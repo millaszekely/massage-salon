@@ -1,0 +1,332 @@
+import logging
+from pathlib import Path
+
+from maintenance.provider import NeonProvider
+from maintenance.backup import BackupManager
+
+from backend.database import DB_PATH
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import create_engine, text
+
+import asyncio
+
+import os
+from dotenv import load_dotenv, set_key
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = BASE_DIR / ".env"
+
+load_dotenv(ENV_FILE)
+
+
+logger = logging.getLogger(__name__)
+
+
+class MaintenanceController:
+    """A Masszázs Salon adatbázis-karbantartási műveleteit vezérli."""
+
+    def __init__(self):
+        self.provider = NeonProvider()
+        self.backup_manager = BackupManager()
+
+    async def check_database_status(self) -> dict:
+        """Ellenőrzi a Neon-projekt állapotát."""
+
+        logger.info("Adatbázis állapotának ellenőrzése.")
+
+        try:
+            project_data = await self.provider.get_project_status()
+
+            logger.info("Neon projekt sikeresen lekérdezve.")
+
+            return {
+                "success": True,
+                "project": project_data
+            }
+
+        except Exception:
+            logger.exception("Nem sikerült lekérdezni az adatbázist.")
+
+            return {
+                "success": False,
+                "project": None
+            }
+
+    def create_local_backup(self) -> Path:
+        """Biztonsági mentést készít a helyi adatbázisról."""
+
+        logger.info("Helyi adatbázismentés indítása.")
+
+        backup_path = self.backup_manager.create_backup(
+            str(DB_PATH)
+        )
+
+        logger.info("Mentés elkészült: %s", backup_path)
+
+        return backup_path
+
+    def restore_local_backup(
+        self,
+        backup_path: str
+    ) -> Path:
+        """Visszaállítja a helyi adatbázist egy mentésből."""
+
+        logger.info("Adatbázis visszaállításának indítása.")
+
+        restored_path = self.backup_manager.restore_backup(
+            backup_path,
+            str(DB_PATH)
+        )
+
+        logger.info("Adatbázis visszaállítva.")
+
+        return restored_path
+
+    def restore_postgres_backup(self, backup_path: str) -> bool:
+        """PostgreSQL adatbázis visszaállítása a tesztbranchre."""
+
+        target_database_url = os.getenv("NEON_RESTORE_URL")
+        original_database_url = os.getenv("NEON_DIRECT_URL")
+
+        if not target_database_url:
+            raise ValueError(
+                "Hiányzik a NEON_RESTORE_URL konfiguráció."
+            )
+
+        if not original_database_url:
+            raise ValueError(
+                "Hiányzik az eredeti adatbázis kapcsolati URL-je."
+            )
+
+        if target_database_url == original_database_url:
+            raise ValueError(
+                "A visszaállítás célja nem lehet az eredeti adatbázis."
+            )
+
+        if not target_database_url.startswith("postgresql://"):
+            raise ValueError(
+                "Érvénytelen tesztadatbázis-kapcsolat."
+            )
+
+        logger.info(
+            "PostgreSQL visszaállítás indítása a tesztbranchre."
+        )
+
+        result = self.backup_manager.restore_postgres_backup(
+            backup_path,
+            target_database_url
+        )
+
+        logger.info("PostgreSQL visszaállítás sikeres.")
+
+        return result
+    def get_table_counts(self, database_url: str) -> dict:
+        """Lekéri az adatbázis tábláinak rekordszámait."""
+
+        engine = create_engine(database_url)
+
+        tables = [
+            "customers",
+            "masseurs",
+            "services",
+            "appointments",
+        ]
+
+        counts = {}
+
+        try:
+            with engine.connect() as connection:
+                for table in tables:
+                    count = connection.execute(
+                        text(f"SELECT COUNT(*) FROM {table}")
+                    ).scalar_one()
+
+                    counts[table] = count
+
+        finally:
+            engine.dispose()
+
+        return counts
+
+    async def retry_operation(
+        self,
+        operation,
+        max_attempts: int = 3,
+    ):
+        """Hibás művelet újrapróbálása exponenciális várakozással."""
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await operation()
+
+            except Exception:
+                logger.exception(
+                    "Művelet sikertelen. Próbálkozás: %s/%s",
+                    attempt,
+                    max_attempts,
+                )
+
+                if attempt == max_attempts:
+                    raise
+
+                await asyncio.sleep(2 ** attempt)
+
+    def start_scheduler(self):
+        """Elindítja az időzített adatbázis-ellenőrzést."""
+
+        self.scheduler = AsyncIOScheduler()
+
+        self.scheduler.add_job(
+            self.check_database_status,
+            trigger="interval",
+            minutes=30,
+            id="database_status_check",
+            replace_existing=True
+        )
+
+        self.scheduler.start()
+
+        logger.info("Az időzített karbantartás elindult.")
+
+    def stop_scheduler(self):
+        """Leállítja az időzített ellenőrzést."""
+
+        if hasattr(self, "scheduler") and self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+
+            logger.info("Az időzített karbantartás leállt.")
+
+    async def replace_database(self) -> dict:
+        """
+        Új Neon-projekt létrehozása és az adatbázis
+        visszaállítása az új projektbe.
+        """
+
+        logger.info("Adatbázis-helyettesítési folyamat indítása.")
+
+        try:
+            # 1. Biztonsági mentés készítése
+            backup_path = self.backup_manager.create_postgres_backup()
+
+            logger.info("Biztonsági mentés elkészült.")
+
+            # 2. Meglévő új projekt ellenőrzése
+            new_project_id = os.getenv(
+                "NEON_REPLACEMENT_PROJECT_ID"
+            )
+
+            if not new_project_id:
+
+                # Új projekt létrehozása
+                result = await self.provider.create_replacement_project(
+                    "luna-salon-replacement"
+                )
+
+                project = result.get("project", {})
+                new_project_id = project.get("id")
+
+                if not new_project_id:
+                    raise RuntimeError(
+                        "Az új projekt azonosítója nem érkezett meg."
+                    )
+
+                # Az azonosító mentése, hogy újrapróbálkozáskor
+                # ne hozzunk létre még egy projektet.
+                set_key(
+                    str(ENV_FILE),
+                    "NEON_REPLACEMENT_PROJECT_ID",
+                    new_project_id,
+                )
+
+                logger.info("Új Neon-projekt létrehozva.")
+
+            # 3. Kapcsolati adatok lekérése
+            details = await self.retry_operation(
+                lambda: self.provider.get_project_connection_details(
+                    new_project_id
+                )
+            )
+
+            new_database_url = details["uri"]
+                        # Biztonsági ellenőrzés
+            original_database_url = os.getenv("NEON_DIRECT_URL")
+
+            if not original_database_url:
+                raise ValueError(
+                    "Hiányzik az eredeti adatbázis kapcsolati URL-je."
+                )
+
+            if new_project_id == os.getenv("NEON_PROJECT_ID"):
+                raise ValueError(
+                    "Az új projekt nem lehet az eredeti projekt."
+                )
+
+            if new_database_url == original_database_url:
+                raise ValueError(
+                    "A visszaállítás célja nem lehet az eredeti adatbázis."
+                )
+
+            if not new_database_url.startswith("postgresql://"):
+                raise ValueError(
+                    "Érvénytelen új adatbázis-kapcsolat."
+                )
+
+            # 4. Mentés visszaállítása az új adatbázisba
+            await self.retry_operation(
+                lambda: asyncio.to_thread(
+                    self.backup_manager.restore_postgres_backup,
+                    str(backup_path),
+                    new_database_url,
+                )
+            )
+
+            logger.info("Adatbázis visszaállítása sikeres.")
+
+            # 5. Eredeti és új adatbázis ellenőrzése
+
+            original_database_url = os.getenv("NEON_DIRECT_URL")
+
+            if not original_database_url:
+                raise ValueError(
+                    "Hiányzik az eredeti adatbázis kapcsolati URL-je."
+                )
+
+            original_counts = self.get_table_counts(
+                original_database_url
+            )
+
+            new_counts = self.get_table_counts(
+                new_database_url
+            )
+
+            if original_counts != new_counts:
+                raise RuntimeError(
+                    "Az adatbázisok rekordszámai nem egyeznek! "
+                    f"Eredeti: {original_counts}, "
+                    f"Új: {new_counts}"
+                )
+
+            logger.info(
+                "Az adatbázisok ellenőrzése sikeres: %s",
+                new_counts
+            )
+            # 6. Kapcsolati URL mentése a konfigurációba
+            set_key(
+                str(ENV_FILE),
+                "NEON_NEW_DATABASE_URL",
+                new_database_url,
+            )
+
+            return {
+                "success": True,
+                "project_id": new_project_id,
+                "database": details["database_name"],
+                "message": "Az adatbázis sikeresen lecserélve.",
+            }
+
+        except Exception:
+            logger.exception(
+                "Az adatbázis-helyettesítési folyamat sikertelen."
+            )
+            raise
