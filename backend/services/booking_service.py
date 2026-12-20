@@ -25,7 +25,7 @@ def intervals_overlap(
     start2: datetime,
     end2: datetime,
 ) -> bool:
-    return start1 < end2 and start2 < end1
+    return start1 < end2 and start2 <= end1
 
 
 # Foglalások kezelése
