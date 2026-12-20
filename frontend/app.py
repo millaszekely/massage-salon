@@ -340,7 +340,8 @@ if booking_counts:
     chart_data = chart_data.set_index("Szolgáltatás")
 
     st.bar_chart(
-        chart_data["Foglalások száma"]
+        chart_data,
+        horizontal=True
     )
 else:
     st.info("Még nincs aktív foglalás.")
