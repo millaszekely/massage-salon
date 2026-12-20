@@ -1,7 +1,7 @@
 import logging
 from pathlib import Path
 
-from maintenance.provider import NeonProvider
+from maintenance.provider import NeonProvider, RenderProvider
 from maintenance.backup import BackupManager
 
 from backend.database import DB_PATH
@@ -317,6 +317,16 @@ class MaintenanceController:
                 "NEON_NEW_DATABASE_URL",
                 new_database_url,
             )
+
+            # 7. Render adatbáziskapcsolat frissítése
+            render_provider = RenderProvider()
+
+            await render_provider.update_database_url(new_database_url)
+
+            # 8. Új deploy indítása
+            await render_provider.deploy_service()
+
+            logger.info("A Render adatbáziskapcsolata frissítve, deploy elindítva.")
 
             return {
                 "success": True,

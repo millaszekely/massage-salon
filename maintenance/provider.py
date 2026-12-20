@@ -248,3 +248,68 @@ class NeonProvider:
             "role_name": role_name,
             "uri": uri,
         }
+
+class RenderProvider:
+    """Kapcsolatot biztosít a Render API-jához."""
+
+    BASE_URL = "https://api.render.com/v1"
+
+    def __init__(self):
+        self.api_key = os.getenv("RENDER_API_KEY")
+        self.service_id = os.getenv("RENDER_SERVICE_ID")
+
+        if not self.api_key:
+            raise ValueError("Hiányzik a RENDER_API_KEY konfiguráció.")
+
+        if not self.service_id:
+            raise ValueError("Hiányzik a RENDER_SERVICE_ID konfiguráció.")
+
+        self.headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    async def update_database_url(self, database_url: str) -> dict:
+        """Frissíti a Render szolgáltatás DATABASE_URL változóját."""
+
+        url = (
+            f"{self.BASE_URL}/services/"
+            f"{self.service_id}/env-vars/DATABASE_URL"
+        )
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.put(
+                url,
+                headers=self.headers,
+                json={"value": database_url},
+            )
+
+            response.raise_for_status()
+
+        logger.info("A Render DATABASE_URL sikeresen frissítve.")
+
+        return {"success": True}
+
+    async def deploy_service(self) -> dict:
+        """Új deploy indítása a frissített környezeti változókkal."""
+
+        url = (
+            f"{self.BASE_URL}/services/"
+            f"{self.service_id}/deploys"
+        )
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                url,
+                headers=self.headers,
+                json={"clearCache": "do_not_clear"},
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+
+        logger.info("Render deploy elindítva.")
+
+        return result
