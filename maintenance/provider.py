@@ -59,12 +59,14 @@ class NeonProvider:
                         "id",
                         "name",
                         "region_id",
+                        "pg_version",
                         "created_at",
                         "updated_at",
                         "status",
                         "maintenance_scheduled_for",
                         "maintenance_starts_at",
                         "consumption_period_end",
+                        "expires_at",
                     ):
                         if key in project:
                             logger.info("%s: %s", key, project[key])
@@ -120,17 +122,46 @@ class NeonProvider:
         current_project = current_data.get("project", {})
 
         region_id = current_project.get("region_id")
+        pg_version = current_project.get("pg_version")
 
         if not region_id:
             raise ValueError(
                 "Nem sikerült lekérni a meglévő projekt régióját."
+            )
+        if pg_version is None:
+            raise ValueError(
+                "A meglévő Neon-projekt PostgreSQL-verziója nem ismert."
+            )
+
+        try:
+            min_compute_cu = float(
+                os.getenv("NEON_COMPUTE_MIN_CU", "0.25")
+            )
+            max_compute_cu = float(
+                os.getenv("NEON_COMPUTE_MAX_CU", "1")
+            )
+        except ValueError as error:
+            raise ValueError(
+                "A Neon compute méretét számként kell megadni."
+            ) from error
+
+        if min_compute_cu < 0.25 or max_compute_cu < min_compute_cu:
+            raise ValueError(
+                "Érvénytelen Neon compute méret: minimum 0.25 CU szükséges, "
+                "a maximum pedig nem lehet kisebb a minimumnál."
             )
 
         payload = {
             "project": {
                 "name": project_name,
                 "region_id": region_id,
+                "pg_version": int(pg_version),
                 "org_id": organization_id,
+                "provisioner": "k8s-neonvm",
+                "default_endpoint_settings": {
+                    "autoscaling_limit_min_cu": min_compute_cu,
+                    "autoscaling_limit_max_cu": max_compute_cu,
+                },
             }
         }
 

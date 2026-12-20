@@ -2,7 +2,7 @@ name: Masszázs Salon Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-demo-maintenance]
   pull_request:
     branches: [main]
 
