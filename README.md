@@ -146,9 +146,12 @@ ellenőrzi, és enélkül nem kezdi meg az írások lezárását. A `.env` fájl
 
 Félbeszakadt csere folytatása: először ellenőrizze a mentés és a
 `maintenance_state.json` állapotát. A vezérlő nem hoz új projektet, ha a
-`NEON_REPLACEMENT_PROJECT_ID` már rögzített. Sikertelen átállásnál a karbantartási
-állapot aktív marad, és csak az ellenőrzött futás folytathatja. Ne indítsa el a
-karbantartót korábban jóváhagyott vagy ismeretlen tartalmú
+`run_state.json` már rögzíti a projektlétrehozás kezdetét vagy célazonosítóját;
+bizonytalan létrehozásnál a szolgáltatói API-val egyeztet, nem indít vakon új
+projektet. Sikeres csere után a vezérlő a helyi `.env` `NEON_PROJECT_ID` és
+`NEON_DIRECT_URL` értékét is az új aktív projektre állítja. Sikertelen átállásnál a
+karbantartási állapot aktív marad, és csak az ellenőrzött futás folytathatja. Ne
+indítsa el a karbantartót korábban jóváhagyott vagy ismeretlen tartalmú
 `maintenance/maintenance_state.json` fájllal; az adatbáziscsere valós Neon- és
 Render-erőforrásokat módosít. A kérés- és futásállapot-fájlok nincsenek Gitbe véve.
 
@@ -225,23 +228,38 @@ SQLite fájl kizárólag helyi fejlesztéshez vagy teszteléshez használható.
 
 ## Teljes cserepróba
 
-Az alábbi folyamatot a kód valósítja meg; a tényleges Neon/Render cserepróbát még le
-kell futtatni, és az eredményét titokmentes naplóval vagy ellenőrzési jegyzőkönyvvel
-kell igazolni. A kötelező lépések:
+A teljes Neon–Render cserepróba 2026-12-20-án sikeresen lefutott:
+
+- Neon forrásprojekt: `twilight-glade-91177265`; új célprojekt:
+  `nameless-silence-50963428`.
+- A végső PostgreSQL-mentés elkészült: `backups/massage_salon_postgres_20261220_112059.dump`.
+  A mentés helyi, Gitben nem követett fájl.
+- A céladatbázis visszaállítása után a vezérlő az összes táblához igazítja az
+  automatikus ID-sorozatokat a meglévő rekordokhoz.
+- A Render deploy sikeres lett (`dep-dcjqrkqvcj2c73esgml0`), és az API adatai
+  pontosan egyeznek az új Neon-adatbázissal.
+- Ellenőrzött rekordszámok: 3 ügyfél, 1 masszőr, 1 szolgáltatás és 3 foglalás;
+  foglalási átfedés nem volt.
+- Az új adatbázisba végzett próbaírás sikeres volt és visszagörgetődött. Az új
+  adatbázis írásvédelme feloldott. A régi forrásprojekt megmaradt, írásvédett, és
+  nem lett törölve.
+- A karbantartási futás és a kérelem `completed` állapotba került. Az első próbaírás
+  feltárta a PostgreSQL-sorozatok eltérését; a javítás utáni folytatás minden
+  utóellenőrzése sikeres.
+
+Az ellenőrzés titok- és személyesadat-mentes eredményei: a fenti projektazonosítók,
+rekordszámok és állapotok. Az API-kulcsok és kapcsolati URL-ek továbbra is csak a
+Gitből kizárt `.env` fájlban szerepelnek. A csereprogram a következő lépéseket végzi:
 
 1. forrás- és backendazonosító, engedély és mentési hely ellenőrzése;
 2. új alkalmazási írások tiltása és végső PostgreSQL mentés;
 3. új Neon-példány létrehozása vagy nyilvántartott félbeszakadt létrehozás folytatása;
-4. mentés visszaállítása az új, üres vagy elkülönített célba;
+4. mentés visszaállítása az új célba, majd az automatikus ID-sorozatok szinkronizálása;
 5. rekordszám-, rekord-, kapcsolati és ütközési szabály ellenőrzése;
 6. Render `DATABASE_URL` frissítése és új telepítés;
-7. egy adatbázist olvasó végponton a visszaállított tartalom ellenőrzése;
+7. az API-adatok és az új adatbázis összevetése;
 8. kontrollált próbaírás az új adatbázisba;
 9. siker rögzítése és karbantartási kérés lezárása.
-
-A tényleges futás naplójában csak titoktól és személyes adattól megtisztított eredményeket
-szabad közzétenni: időpont, projektazonosító, rekordszámok, állapotok és sikertelenség
-okai. A leadáskor ide kell hivatkozni a tényleges naplófájlra vagy ellenőrzési jegyzőkönyvre.
 
 ## Tervezési döntések
 

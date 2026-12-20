@@ -459,6 +459,35 @@ class MaintenanceController:
             probe_engine.dispose()
 
     @staticmethod
+    def synchronize_postgres_sequences(database_url: str) -> None:
+        """Aligns restored PostgreSQL ID sequences with their table contents."""
+
+        tables = (
+            "maintenance_state",
+            "customers",
+            "masseurs",
+            "services",
+            "appointments",
+        )
+        sequence_engine = create_engine(database_url)
+        try:
+            with sequence_engine.begin() as connection:
+                for table in tables:
+                    connection.execute(
+                        text(
+                            f"""
+                            SELECT setval(
+                                pg_get_serial_sequence('{table}', 'id'),
+                                COALESCE((SELECT MAX(id) FROM {table}), 1),
+                                EXISTS(SELECT 1 FROM {table})
+                            )
+                            """
+                        )
+                    ).scalar_one()
+        finally:
+            sequence_engine.dispose()
+
+    @staticmethod
     def run_state_path() -> Path:
         return BASE_DIR / "maintenance" / "run_state.json"
 
@@ -591,6 +620,19 @@ class MaintenanceController:
             request["request_id"]
         )
 
+    def activate_project_configuration(
+        self,
+        project_id: str,
+        database_url: str,
+    ) -> None:
+        """Points future maintenance runs at the active Neon project."""
+
+        set_key(str(ENV_FILE), "NEON_PROJECT_ID", project_id)
+        set_key(str(ENV_FILE), "NEON_DIRECT_URL", database_url)
+        os.environ["NEON_PROJECT_ID"] = project_id
+        os.environ["NEON_DIRECT_URL"] = database_url
+
+
     async def replace_database(self) -> dict:
         """
         Új Neon-projekt létrehozása és az adatbázis
@@ -611,6 +653,31 @@ class MaintenanceController:
                 }
 
             if request.get("completed"):
+                run = self.load_run_state(request["request_id"])
+                if (
+                    run is not None
+                    and run.get("phase") == "completed"
+                    and run.get("active_project_id")
+                ):
+                    if run.get("source_project_id") != request.get(
+                        "target_project_id"
+                    ):
+                        raise RuntimeError(
+                            "A befejezett karbantartási futás forrása eltér "
+                            "a kérelemtől."
+                        )
+                    details = await self.provider.get_project_connection_details(
+                        run["active_project_id"]
+                    )
+                    self.activate_project_configuration(
+                        run["active_project_id"],
+                        details["uri"],
+                    )
+                    return {
+                        "success": True,
+                        "project_id": run["active_project_id"],
+                        "message": "A befejezett csere aktív Neon-beállításai frissítve.",
+                    }
                 logger.info("A karbantartási kérés már teljesítve lett.")
                 return {
                     "success": False,
@@ -649,10 +716,23 @@ class MaintenanceController:
 
             if run["phase"] == "completed":
                 if not request.get("completed"):
+                    request["active_project_id"] = run.get("active_project_id")
                     self.complete_maintenance_request(request)
+                active_project_id = run.get("active_project_id")
+                if not active_project_id:
+                    raise RuntimeError(
+                        "A befejezett futásból hiányzik az aktív Neon-projekt."
+                    )
+                details = await self.provider.get_project_connection_details(
+                    active_project_id
+                )
+                self.activate_project_configuration(
+                    active_project_id,
+                    details["uri"],
+                )
                 return {
                     "success": True,
-                    "project_id": run["active_project_id"],
+                    "project_id": active_project_id,
                     "message": "Ez a karbantartási futás már sikeresen befejeződött.",
                 }
 
@@ -757,6 +837,7 @@ class MaintenanceController:
                 )
                 self.save_run_state(run, phase="restored")
 
+            self.synchronize_postgres_sequences(new_database_url)
             target_snapshot = self.get_database_snapshot(new_database_url)
             if source_snapshot != target_snapshot:
                 raise RuntimeError(
@@ -815,7 +896,12 @@ class MaintenanceController:
 
             set_maintenance_mode(new_database_url, False)
             self.save_run_state(run, phase="completed")
+            request["active_project_id"] = new_project_id
             self.complete_maintenance_request(request)
+            self.activate_project_configuration(
+                new_project_id,
+                new_database_url,
+            )
 
             return {
                 "success": True,

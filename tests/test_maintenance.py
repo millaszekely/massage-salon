@@ -1,11 +1,12 @@
 import pytest
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+import os
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from datetime import datetime, timedelta, timezone
 
 from maintenance.provider import NeonProvider
 from maintenance.backup import BackupManager
-from maintenance.controller import MaintenanceController
+from maintenance.controller import ENV_FILE, MaintenanceController
 from backend.database import Base
 from backend.models import Appointment, Customer, Masseur, Service
 from sqlalchemy import create_engine
@@ -474,6 +475,7 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
             "booking_rule": [],
         }
     )
+    controller.synchronize_postgres_sequences = MagicMock()
     controller.verify_deployed_backend = AsyncMock()
     controller.verify_backend_write_gate = AsyncMock()
     controller.verify_database_writable = MagicMock()
@@ -656,15 +658,28 @@ async def test_replace_database_verifies_data_and_unlocks_only_after_probe(
     run_state = controller.load_run_state.return_value
     run_state["phase"] = "requested"
     maintenance_mode = MagicMock()
+    set_key_mock = MagicMock()
     monkeypatch.setattr(
         "maintenance.controller.set_maintenance_mode",
         maintenance_mode,
     )
+    monkeypatch.setattr("maintenance.controller.set_key", set_key_mock)
 
     result = await controller.replace_database()
 
     assert result["success"] is True
+    assert set_key_mock.call_args_list[-2:] == [
+        call(str(ENV_FILE), "NEON_PROJECT_ID", "replacement-project"),
+        call(
+            str(ENV_FILE),
+            "NEON_DIRECT_URL",
+            "postgresql://test:test@localhost/replacement",
+        ),
+    ]
     controller.verify_backend_write_gate.assert_awaited_once()
+    controller.synchronize_postgres_sequences.assert_called_once_with(
+        "postgresql://test:test@localhost/replacement"
+    )
     controller.verify_deployed_backend.assert_awaited_once()
     controller.verify_database_writable.assert_called_once_with(
         "postgresql://test:test@localhost/replacement"
@@ -678,6 +693,30 @@ async def test_replace_database_verifies_data_and_unlocks_only_after_probe(
         False,
     )
     controller.complete_maintenance_request.assert_called_once()
+
+
+def test_synchronize_postgres_sequences_aligns_all_auto_id_tables(monkeypatch):
+    connection = MagicMock()
+    engine = MagicMock()
+    engine.begin.return_value.__enter__.return_value = connection
+    monkeypatch.setattr("maintenance.controller.create_engine", lambda _: engine)
+
+    MaintenanceController.synchronize_postgres_sequences(
+        "postgresql://test:test@localhost/replacement"
+    )
+
+    statements = [str(call.args[0]) for call in connection.execute.call_args_list]
+    assert len(statements) == 5
+    assert all("pg_get_serial_sequence" in statement for statement in statements)
+    for table in (
+        "maintenance_state",
+        "customers",
+        "masseurs",
+        "services",
+        "appointments",
+    ):
+        assert any(f"FROM {table}" in statement for statement in statements)
+    engine.dispose.assert_called_once()
 
 
 def test_completed_maintenance_request_is_not_replaced(monkeypatch):
@@ -698,6 +737,61 @@ def test_completed_maintenance_request_is_not_replaced(monkeypatch):
 
     assert result["success"] is False
     assert "már teljesítve" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_completed_request_repairs_active_neon_configuration(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "original-project")
+    monkeypatch.setenv(
+        "NEON_DIRECT_URL",
+        "postgresql://test:test@localhost/original",
+    )
+    set_key_mock = MagicMock()
+    monkeypatch.setattr("maintenance.controller.set_key", set_key_mock)
+
+    controller = MaintenanceController()
+    request = {
+        "request_id": "TEST-MAINT-COMPLETE",
+        "target_project_id": "original-project",
+        "authorized": True,
+        "completed": True,
+    }
+    controller.load_maintenance_request = MagicMock(return_value=request)
+    controller.load_run_state = MagicMock(
+        return_value={
+            "request_id": "TEST-MAINT-COMPLETE",
+            "source_project_id": "original-project",
+            "phase": "completed",
+            "active_project_id": "replacement-project",
+        }
+    )
+    controller.provider.get_project_connection_details = AsyncMock(
+        return_value={
+            "uri": "postgresql://test:test@localhost/replacement",
+        }
+    )
+
+    result = await controller.replace_database()
+
+    assert result["success"] is True
+    assert result["project_id"] == "replacement-project"
+    assert set_key_mock.call_args_list == [
+        call(
+            str(ENV_FILE),
+            "NEON_PROJECT_ID",
+            "replacement-project",
+        ),
+        call(
+            str(ENV_FILE),
+            "NEON_DIRECT_URL",
+            "postgresql://test:test@localhost/replacement",
+        ),
+    ]
+    assert os.environ["NEON_PROJECT_ID"] == "replacement-project"
+    assert os.environ["NEON_DIRECT_URL"] == (
+        "postgresql://test:test@localhost/replacement"
+    )
 
 
 def test_unauthorized_maintenance_request_is_rejected(monkeypatch):
