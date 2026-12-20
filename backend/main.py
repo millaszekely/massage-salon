@@ -59,25 +59,3 @@ def health_check():
         "status": "ok",
         "application": "Masszázs Szalon"
     }
-
-from backend.database import engine
-from sqlalchemy import text
-
-@app.get("/db-check")
-def db_check():
-    with engine.connect() as connection:
-        database = connection.execute(
-            text("SELECT current_database()")
-        ).scalar()
-
-        counts = {}
-
-        for table in ["customers", "masseurs", "services", "appointments"]:
-            counts[table] = connection.execute(
-                text(f"SELECT COUNT(*) FROM {table}")
-            ).scalar()
-
-    return {
-        "database": database,
-        "records": counts
-    }
