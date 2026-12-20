@@ -49,6 +49,28 @@ class NeonProvider:
 
                     logger.info("Neon projekt sikeresen lekérdezve.")
 
+                    project_data = response.json()
+
+                    project = project_data.get("project", {})
+
+                    logger.info("Neon projekt mezői: %s", sorted(project.keys()))
+
+                    for key in (
+                        "id",
+                        "name",
+                        "region_id",
+                        "created_at",
+                        "updated_at",
+                        "status",
+                        "maintenance_scheduled_for",
+                        "maintenance_starts_at",
+                        "consumption_period_end",
+                    ):
+                        if key in project:
+                            logger.info("%s: %s", key, project[key])
+
+                    return project_data
+
                     return response.json()
 
                 except httpx.HTTPStatusError as error:
@@ -313,3 +335,54 @@ class RenderProvider:
         logger.info("Render deploy elindítva.")
 
         return result
+
+    async def get_deploy_status(self, deploy_id: str) -> dict:
+        """Lekéri egy Render deploy állapotát."""
+
+        url = (
+            f"{self.BASE_URL}/services/"
+            f"{self.service_id}/deploys/{deploy_id}"
+        )
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(
+                url,
+                headers=self.headers
+            )
+
+            response.raise_for_status()
+
+            return response.json()
+
+    async def wait_for_deploy(
+        self,
+        deploy_id: str,
+        max_attempts: int = 30,
+        interval: int = 10
+    ) -> bool:
+        """Megvárja a Render deploy befejezését."""
+
+        for attempt in range(max_attempts):
+            result = await self.get_deploy_status(deploy_id)
+
+            status = result.get("status", "").lower()
+
+            logger.info(
+                "Render deploy állapota: %s (%s/%s)",
+                status,
+                attempt + 1,
+                max_attempts
+            )
+
+            if status == "live":
+                logger.info("A Render deploy sikeresen befejeződött.")
+                return True
+
+            if status in ("failed", "canceled"):
+                logger.error("A Render deploy sikertelen: %s", status)
+                return False
+
+            await asyncio.sleep(interval)
+
+        logger.error("A Render deploy ellenőrzése időtúllépés miatt leállt.")
+        return False

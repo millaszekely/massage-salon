@@ -10,6 +10,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import create_engine, text
 
 import asyncio
+import json
 
 import os
 from dotenv import load_dotenv, set_key
@@ -37,11 +38,31 @@ class MaintenanceController:
 
         try:
             project_data = await self.provider.get_project_status()
+            project = project_data.get("project", {})
 
-            logger.info("Neon projekt sikeresen lekérdezve.")
+            consumption_end = project.get("consumption_period_end")
+            maintenance_window = project.get("settings", {}).get(
+                "maintenance_window", {}
+            )
+
+            result = {
+                "success": True,
+                "project_id": project.get("id"),
+                "project_name": project.get("name"),
+                "subscription": project.get("owner", {}).get(
+                    "subscription_type"
+                ),
+                "consumption_period_end": consumption_end,
+                "maintenance_window": maintenance_window,
+            }
+
+            logger.info("Neon projekt: %s", result["project_name"])
+            logger.info("Előfizetés: %s", result["subscription"])
+            logger.info("Fogyasztási időszak vége: %s", consumption_end)
+            logger.info("Karbantartási időablak: %s", maintenance_window)
 
             return {
-                "success": True,
+                **result,
                 "project": project_data
             }
 
@@ -52,7 +73,7 @@ class MaintenanceController:
                 "success": False,
                 "project": None
             }
-
+        
     def create_local_backup(self) -> Path:
         """Biztonsági mentést készít a helyi adatbázisról."""
 
@@ -182,13 +203,14 @@ class MaintenanceController:
             trigger="interval",
             minutes=30,
             id="database_status_check",
-            replace_existing=True
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
 
         self.scheduler.start()
 
         logger.info("Az időzített karbantartás elindult.")
-
     def stop_scheduler(self):
         """Leállítja az időzített ellenőrzést."""
 
@@ -196,6 +218,35 @@ class MaintenanceController:
             self.scheduler.shutdown(wait=False)
 
             logger.info("Az időzített karbantartás leállt.")
+
+    def load_maintenance_request(self) -> dict:
+        """Betölti a karbantartási kérelmet."""
+
+        state_file = BASE_DIR / "maintenance" / "maintenance_state.json"
+
+        if not state_file.exists():
+            raise FileNotFoundError(
+                "Nem található a karbantartási kérés."
+            )
+
+        with open(state_file, "r", encoding="utf-8") as file:
+            return json.load(file)
+
+
+    def complete_maintenance_request(self, request: dict) -> None:
+        """Sikeres adatbáziscsere után teljesítettnek jelöli a kérést."""
+
+        state_file = BASE_DIR / "maintenance" / "maintenance_state.json"
+
+        request["completed"] = True
+
+        with open(state_file, "w", encoding="utf-8") as file:
+            json.dump(request, file, indent=4, ensure_ascii=False)
+
+        logger.info(
+            "Karbantartási kérés teljesítve: %s",
+            request["request_id"]
+        )
 
     async def replace_database(self) -> dict:
         """
@@ -206,6 +257,32 @@ class MaintenanceController:
         logger.info("Adatbázis-helyettesítési folyamat indítása.")
 
         try:
+            # 0. Karbantartási kérés ellenőrzése
+            request = self.load_maintenance_request()
+
+            if not request.get("authorized"):
+                logger.warning("A karbantartási kérés nincs engedélyezve.")
+                return {
+                    "success": False,
+                    "message": "A karbantartási kérés nincs engedélyezve."
+                }
+
+            if request.get("completed"):
+                logger.info("A karbantartási kérés már teljesítve lett.")
+                return {
+                    "success": False,
+                    "message": "Ez a karbantartási kérés már teljesítve lett."
+                }
+
+            if request.get("target_project_id") != os.getenv("NEON_PROJECT_ID"):
+                raise ValueError(
+                    "A karbantartási kérés nem az aktuális Neon-projektre vonatkozik."
+                )
+
+            logger.info(
+                "Engedélyezett karbantartási kérés: %s",
+                request["request_id"]
+            )
             # 1. Biztonsági mentés készítése
             backup_path = self.backup_manager.create_postgres_backup()
 
@@ -321,20 +398,80 @@ class MaintenanceController:
             # 7. Render adatbáziskapcsolat frissítése
             render_provider = RenderProvider()
 
-            await render_provider.update_database_url(new_database_url)
+            try:
+                await render_provider.update_database_url(new_database_url)
 
-            # 8. Új deploy indítása
-            await render_provider.deploy_service()
+                logger.info(
+                    "A Render DATABASE_URL sikeresen frissítve."
+                )
 
-            logger.info("A Render adatbáziskapcsolata frissítve, deploy elindítva.")
+            except Exception as error:
+                logger.exception(
+                    "A Render adatbáziskapcsolat frissítése sikertelen."
+                )
+
+                return {
+                    "success": False,
+                    "database_restored": True,
+                    "render_updated": False,
+                    "project_id": new_project_id,
+                    "message": f"Az új adatbázis elkészült, de a Render frissítése sikertelen: {error}",
+                }
+
+            # 8. Új deploy indítása és ellenőrzése
+            try:
+                deploy_result = await render_provider.deploy_service()
+
+                deploy_id = deploy_result.get("id")
+
+                if not deploy_id:
+                    raise RuntimeError(
+                        "A Render API nem adott vissza deploy azonosítót."
+                    )
+
+                logger.info(
+                    "Render deploy elindítva. Azonosító: %s",
+                    deploy_id
+                )
+
+                deploy_success = await render_provider.wait_for_deploy(
+                    deploy_id
+                )
+
+                if not deploy_success:
+                    return {
+                        "success": False,
+                        "database_restored": True,
+                        "render_updated": True,
+                        "deploy_started": True,
+                        "deploy_completed": False,
+                        "project_id": new_project_id,
+                        "message": "A deploy nem fejeződött be sikeresen."
+                    }
+
+                logger.info("A Render deploy sikeresen befejeződött.")
+
+            except Exception as error:
+                logger.exception("A Render deploy sikertelen.")
+
+                return {
+                    "success": False,
+                    "database_restored": True,
+                    "render_updated": True,
+                    "deploy_started": False,
+                    "project_id": new_project_id,
+                    "message": f"Render deploy hiba: {error}"
+                }
+
+            # 9. Karbantartási kérés teljesítése
+            self.complete_maintenance_request(request)
 
             return {
                 "success": True,
                 "project_id": new_project_id,
                 "database": details["database_name"],
-                "message": "Az adatbázis sikeresen lecserélve.",
+                "message": "Az adatbázis sikeresen lecserélve."
             }
-
         except Exception:
             logger.exception(
                 "Az adatbázis-helyettesítési folyamat sikertelen."

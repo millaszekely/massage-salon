@@ -96,8 +96,15 @@ class BackupManager:
         backup_name = f"massage_salon_postgres_{timestamp}.dump"
         destination = self.backup_directory / backup_name
 
+        pg_dump = shutil.which("pg_dump")
+
+        if pg_dump is None:
+            raise RuntimeError(
+                "A pg_dump program nem található a PATH környezeti változóban."
+            )
+
         command = [
-            "/usr/lib/postgresql/18/bin/pg_dump",
+            pg_dump,
             "--format=custom",
             "--no-owner",
             "--no-acl",
@@ -171,8 +178,15 @@ class BackupManager:
                 "Érvénytelen PostgreSQL kapcsolati URL."
             )
 
+        pg_restore = shutil.which("pg_restore")
+
+        if pg_restore is None:
+            raise RuntimeError(
+                "A pg_restore program nem található a PATH környezeti változóban."
+            )
+
         command = [
-            "/usr/lib/postgresql/18/bin/pg_restore",
+            pg_restore,
             "--clean",
             "--if-exists",
             "--no-owner",

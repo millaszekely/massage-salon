@@ -255,3 +255,164 @@ def test_controller_restores_to_test_branch(monkeypatch, tmp_path):
         str(backup_file),
         "postgresql://test:test@localhost/restore"
     )
+
+def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
+    """A replace_database teszteléséhez szükséges környezet."""
+
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "original-project")
+    monkeypatch.setenv("NEON_REPLACEMENT_PROJECT_ID", "replacement-project")
+    monkeypatch.setenv(
+        "NEON_DIRECT_URL",
+        "postgresql://test:test@localhost/original"
+    )
+
+    controller = MaintenanceController()
+    controller.load_maintenance_request = MagicMock(
+        return_value={
+            "request_id": "TEST-MAINT-001",
+            "target_project_id": "original-project",
+            "authorized": True,
+            "completed": False
+        }
+    )
+
+    controller.complete_maintenance_request = MagicMock()
+
+    backup_file = tmp_path / "backup.dump"
+    backup_file.write_text("test backup")
+
+    controller.backup_manager.create_postgres_backup = MagicMock(
+        return_value=backup_file
+    )
+
+    controller.backup_manager.restore_postgres_backup = MagicMock(
+        return_value=True
+    )
+
+    controller.provider.get_project_connection_details = AsyncMock(
+        return_value={
+            "uri": "postgresql://test:test@localhost/replacement",
+            "database_name": "neondb"
+        }
+    )
+
+    controller.get_table_counts = MagicMock(
+        return_value={"customers": 2, "appointments": 3}
+    )
+
+    async def retry_once(operation):
+        return await operation()
+
+    controller.retry_operation = retry_once
+
+    monkeypatch.setattr(
+        "maintenance.controller.RenderProvider",
+        lambda: render_mock
+    )
+
+    monkeypatch.setattr(
+        "maintenance.controller.set_key",
+        MagicMock()
+    )
+
+    return controller
+
+
+@pytest.mark.asyncio
+async def test_replace_database_render_update_failure(
+    monkeypatch, tmp_path
+):
+    render_mock = MagicMock()
+
+    render_mock.update_database_url = AsyncMock(
+        side_effect=RuntimeError("Render API error")
+    )
+
+    render_mock.deploy_service = AsyncMock()
+
+    controller = prepare_replace_database_test(
+        monkeypatch, tmp_path, render_mock
+    )
+
+    result = await controller.replace_database()
+
+    assert result["success"] is False
+    assert result["database_restored"] is True
+    assert result["render_updated"] is False
+
+    render_mock.update_database_url.assert_awaited_once()
+    render_mock.deploy_service.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_replace_database_deploy_failure(
+    monkeypatch, tmp_path
+):
+    render_mock = MagicMock()
+
+    render_mock.update_database_url = AsyncMock(
+        return_value={"success": True}
+    )
+
+    render_mock.deploy_service = AsyncMock(
+        side_effect=RuntimeError("Deploy error")
+    )
+
+    controller = prepare_replace_database_test(
+        monkeypatch, tmp_path, render_mock
+    )
+
+    result = await controller.replace_database()
+
+    assert result["success"] is False
+    assert result["database_restored"] is True
+    assert result["render_updated"] is True
+    assert result["deploy_started"] is False
+
+    render_mock.update_database_url.assert_awaited_once()
+    render_mock.deploy_service.assert_awaited_once()
+
+
+def test_completed_maintenance_request_is_not_replaced(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "original-project")
+
+    controller = MaintenanceController()
+    controller.load_maintenance_request = MagicMock(
+        return_value={
+            "request_id": "TEST-MAINT-COMPLETE",
+            "target_project_id": "original-project",
+            "authorized": True,
+            "completed": True,
+        }
+    )
+
+    import asyncio
+
+    result = asyncio.run(controller.replace_database())
+
+    assert result["success"] is False
+    assert "már teljesítve" in result["message"]
+
+
+def test_unauthorized_maintenance_request_is_rejected(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "original-project")
+
+    controller = MaintenanceController()
+    controller.load_maintenance_request = MagicMock(
+        return_value={
+            "request_id": "TEST-MAINT-DENIED",
+            "target_project_id": "original-project",
+            "authorized": False,
+            "completed": False,
+        }
+    )
+
+    import asyncio
+
+    result = asyncio.run(controller.replace_database())
+
+    assert result["success"] is False
+    assert "nincs engedélyezve" in result["message"]
