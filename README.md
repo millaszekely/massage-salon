@@ -118,10 +118,22 @@ helyettesít a tesztcsomag.
 python -m maintenance
 ```
 
-A karbantartó APSchedulerrel 30 percenként ellenőrzi a Neon projekt állapotát.
+A karbantartó APSchedulerrel alapértelmezés szerint 30 percenként ellenőrzi a Neon
+projekt állapotát.
 Minden hálózati művelethez `httpx.AsyncClient` és időkorlát tartozik. Csere csak
 `maintenance/maintenance_state.json` előzetesen engedélyezett és befejezetlen kérésére
 indulhat.
+
+Az ellenőrzés időköze a `MAINTENANCE_INTERVAL_MINUTES` változóval állítható
+(alapértéke 30 perc). Ha a Neon API `expires_at` mezőt ad vissza, a vezérlő UTC-re
+normalizálva figyelmeztet, ha a lejárat a `MAINTENANCE_EXPIRY_WARNING_DAYS` napon
+belül várható (alapértéke 7). A `consumption_period_end` a számlázási időszak végét
+jelöli, nem a projekt lejáratát.
+
+Az új Neon-projekt az aktuális projekt régióját és PostgreSQL-verzióját örökli. A
+compute tartomány a `NEON_COMPUTE_MIN_CU` és `NEON_COMPUTE_MAX_CU` változóval
+adható meg; az alapérték 0.25–1 CU. A Neon fiókcsomagot és a létrehozható projektek
+kvótáját a Neon-fiók határozza meg, ezeket a program nem váltja át automatikusan.
 
 A mentés formátuma PostgreSQL esetén `pg_dump --format=custom` fájl a `backups/`
 mappában, helyi SQLite esetén a mentett fájl másolata. A mentés független, naplózott
@@ -147,6 +159,12 @@ munkafolyamat minden `push` és `pull_request` esetén Python 3.12-t állít be,
 telepíti a függőségeket és lefuttatja a közös pytest csomagot.
 
 ### Dokumentált CI-hibajavítás
+
+Az alábbi korábbi sikertelen futások a tesztkörnyezetből hiányzó mockolt
+Neon-konfiguráció miatt buktak el. Ez hibajavítási előzmény, de önmagában nem
+igazolja a PDF 4.4. pontjában kért, szándékosan előidézett alkalmazáshibát. Ahhoz
+külön, felhős telepítéshez nem kapcsolt ágon kell dokumentálni egy meglévő teszt által
+jelzett hibát, a javítást és a javított zöld futást.
 
 1. A [f003b71](https://github.com/millaszekely/massage-salon/commit/f003b71)
    commitban bekerült a GitHub Actions workflow. A hozzá tartozó
@@ -185,9 +203,9 @@ A tényleges URL-eket a telepítés után kell rögzíteni:
 
 Ellenőrzés 2026-12-20:
 
-- A Render `/health` végpont `{"status":"ok","application":"Masszázs Szalon"}`
-  választ adott. A karbantartási zárat támogató telepítés ezen felül
-  `write_gate: "database_row_lock_v1"` mezőt is ad.
+- A Render `/health` végpont állapotválasza tartalmazza a
+  `write_gate: "database_row_lock_v1"` mezőt, amely a karbantartási írásvédelmet
+  jelzi.
 - A telepített Render backend `/services/` végpontja visszaolvasta a Neon/PostgreSQL
   fiktív kezdeti szolgáltatási adatot.
 - A Streamlit alkalmazás elérési URL-je aktivált; a böngésző első megnyitáskor
@@ -197,9 +215,11 @@ Ellenőrzés 2026-12-20:
 A backend újraindításakor és újratelepítésekor a Neon PostgreSQL-adatbázis marad meg.
 SQLite fájl kizárólag helyi fejlesztéshez vagy teszteléshez használható.
 
-## Megvalósított teljes cserepróba
+## Teljes cserepróba
 
-A teljes Neon/Render cserepróbát a következő lépések igazolják:
+Az alábbi folyamatot a kód valósítja meg; a tényleges Neon/Render cserepróbát még le
+kell futtatni, és az eredményét titokmentes naplóval vagy ellenőrzési jegyzőkönyvvel
+kell igazolni. A kötelező lépések:
 
 1. forrás- és backendazonosító, engedély és mentési hely ellenőrzése;
 2. új alkalmazási írások tiltása és végső PostgreSQL mentés;

@@ -1,7 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from maintenance.provider import NeonProvider
 from maintenance.backup import BackupManager
@@ -138,6 +138,97 @@ async def test_controller_checks_database_status(monkeypatch):
     assert result["success"] is True
     assert result["project"]["project"]["name"] == "Masszázs Salon"
 
+
+@pytest.mark.asyncio
+async def test_controller_warns_when_project_expiry_is_within_configured_window(
+    monkeypatch,
+):
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=3)
+    ).astimezone(timezone(timedelta(hours=2)))
+
+    class MockProvider:
+        async def get_project_status(self):
+            return {
+                "project": {
+                    "id": "test-project",
+                    "expires_at": expires_at.isoformat(),
+                }
+            }
+
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    monkeypatch.setenv("MAINTENANCE_EXPIRY_WARNING_DAYS", "7")
+    monkeypatch.setattr("maintenance.controller.NeonProvider", MockProvider)
+
+    result = await MaintenanceController().check_database_status()
+
+    assert result["success"] is True
+    assert result["expiry_warning"] is True
+    assert result["expires_at"].endswith("+00:00")
+
+
+@pytest.mark.asyncio
+async def test_consumption_period_end_is_not_treated_as_project_expiry(
+    monkeypatch,
+):
+    consumption_period_end = (
+        datetime.now(timezone.utc) + timedelta(days=2)
+    ).isoformat()
+
+    class MockProvider:
+        async def get_project_status(self):
+            return {
+                "project": {
+                    "id": "test-project",
+                    "consumption_period_end": consumption_period_end,
+                }
+            }
+
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    monkeypatch.setattr("maintenance.controller.NeonProvider", MockProvider)
+
+    result = await MaintenanceController().check_database_status()
+
+    assert result["success"] is True
+    assert result["consumption_period_end"] == consumption_period_end
+    assert result["expires_at"] is None
+    assert result["expiry_warning"] is False
+
+
+def test_scheduler_uses_configured_interval(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    monkeypatch.setenv("MAINTENANCE_INTERVAL_MINUTES", "17")
+    monkeypatch.setattr(
+        "maintenance.controller.NeonProvider",
+        lambda: MagicMock(),
+    )
+    scheduler = MagicMock()
+    monkeypatch.setattr(
+        "maintenance.controller.AsyncIOScheduler",
+        lambda: scheduler,
+    )
+
+    MaintenanceController().start_scheduler()
+
+    assert scheduler.add_job.call_args.kwargs["minutes"] == 17
+
+
+def test_scheduler_rejects_non_positive_interval(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    monkeypatch.setenv("MAINTENANCE_INTERVAL_MINUTES", "0")
+    monkeypatch.setattr(
+        "maintenance.controller.NeonProvider",
+        lambda: MagicMock(),
+    )
+
+    with pytest.raises(ValueError, match="legalább 1"):
+        MaintenanceController()
+
+
 @pytest.mark.asyncio
 async def test_provider_retries_after_temporary_error(provider):
 
@@ -167,6 +258,62 @@ async def test_provider_retries_after_temporary_error(provider):
 
     assert result["project"]["id"] == "test-project-id"
     assert mock_get.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_create_replacement_project_sets_explicit_database_configuration(
+    provider,
+    monkeypatch,
+):
+    monkeypatch.setenv("NEON_ORGANIZATION_ID", "test-organization")
+    monkeypatch.setenv("NEON_COMPUTE_MIN_CU", "0.25")
+    monkeypatch.setenv("NEON_COMPUTE_MAX_CU", "1")
+    provider.get_project_status = AsyncMock(
+        return_value={
+            "project": {
+                "region_id": "aws-eu-central-1",
+                "pg_version": 16,
+            }
+        }
+    )
+    response = MagicMock()
+    response.json.return_value = {"project": {"id": "replacement-project"}}
+    response.raise_for_status.return_value = None
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=response)
+
+    with patch(
+        "maintenance.provider.httpx.AsyncClient",
+        return_value=client,
+    ):
+        result = await provider.create_replacement_project("test-replacement")
+
+    assert result["project"]["id"] == "replacement-project"
+    payload = client.post.await_args.kwargs["json"]["project"]
+    assert payload["region_id"] == "aws-eu-central-1"
+    assert payload["pg_version"] == 16
+    assert payload["provisioner"] == "k8s-neonvm"
+    assert payload["default_endpoint_settings"] == {
+        "autoscaling_limit_min_cu": 0.25,
+        "autoscaling_limit_max_cu": 1.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_replacement_project_rejects_missing_postgres_version(
+    provider,
+    monkeypatch,
+):
+    monkeypatch.setenv("NEON_ORGANIZATION_ID", "test-organization")
+    provider.get_project_status = AsyncMock(
+        return_value={"project": {"region_id": "aws-eu-central-1"}}
+    )
+
+    with pytest.raises(ValueError, match="verziója nem ismert"):
+        await provider.create_replacement_project("test-replacement")
+
 
 def test_postgres_backup_missing_url(tmp_path, monkeypatch):
     monkeypatch.delenv("NEON_DIRECT_URL", raising=False)

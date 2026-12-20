@@ -46,6 +46,40 @@ class MaintenanceController:
     def __init__(self):
         self.provider = NeonProvider()
         self.backup_manager = BackupManager()
+        self.check_interval_minutes = self._positive_int_setting(
+            "MAINTENANCE_INTERVAL_MINUTES",
+            default=30,
+        )
+        self.expiry_warning_days = self._positive_int_setting(
+            "MAINTENANCE_EXPIRY_WARNING_DAYS",
+            default=7,
+        )
+
+    @staticmethod
+    def _positive_int_setting(name: str, default: int) -> int:
+        try:
+            value = int(os.getenv(name, str(default)))
+        except ValueError as error:
+            raise ValueError(f"A {name} értéke egész szám legyen.") from error
+
+        if value < 1:
+            raise ValueError(f"A {name} értékének legalább 1-nek kell lennie.")
+
+        return value
+
+    @staticmethod
+    def _parse_utc_datetime(value: str | None) -> datetime | None:
+        if value is None:
+            return None
+
+        if not isinstance(value, str):
+            raise ValueError("A Neon dátummezője nem szöveges érték.")
+
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
 
     async def check_database_status(self) -> dict:
         """Ellenőrzi a Neon-projekt állapotát."""
@@ -57,6 +91,13 @@ class MaintenanceController:
             project = project_data.get("project", {})
 
             consumption_end = project.get("consumption_period_end")
+            expires_at = self._parse_utc_datetime(project.get("expires_at"))
+            expiry_warning = (
+                expires_at is not None
+                and expires_at
+                <= datetime.now(timezone.utc)
+                + timedelta(days=self.expiry_warning_days)
+            )
             maintenance_window = project.get("settings", {}).get(
                 "maintenance_window", {}
             )
@@ -69,6 +110,11 @@ class MaintenanceController:
                     "subscription_type"
                 ),
                 "consumption_period_end": consumption_end,
+                "expires_at": (
+                    expires_at.isoformat() if expires_at is not None else None
+                ),
+                "expiry_warning": expiry_warning,
+                "expiry_warning_days": self.expiry_warning_days,
                 "maintenance_window": maintenance_window,
             }
 
@@ -76,6 +122,12 @@ class MaintenanceController:
             logger.info("Előfizetés: %s", result["subscription"])
             logger.info("Fogyasztási időszak vége: %s", consumption_end)
             logger.info("Karbantartási időablak: %s", maintenance_window)
+            if expiry_warning:
+                logger.warning(
+                    "A Neon-projekt lejárt vagy %s napon belül lejár: %s",
+                    self.expiry_warning_days,
+                    expires_at.isoformat(),
+                )
 
             return {
                 **result,
@@ -492,7 +544,7 @@ class MaintenanceController:
         self.scheduler.add_job(
             self.check_database_status,
             trigger="interval",
-            minutes=30,
+            minutes=self.check_interval_minutes,
             id="database_status_check",
             replace_existing=True,
             max_instances=1,
