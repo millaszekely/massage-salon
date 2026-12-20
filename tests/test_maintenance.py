@@ -355,6 +355,8 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
 
 @pytest.mark.asyncio
 async def test_verify_deployed_backend_accepts_matching_api_data(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
     monkeypatch.setenv(
         "RENDER_BACKEND_URL",
         "https://massage-salon.example",
@@ -396,6 +398,8 @@ async def test_verify_deployed_backend_accepts_matching_api_data(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_verify_deployed_backend_rejects_mismatched_api_data(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
     monkeypatch.setenv(
         "RENDER_BACKEND_URL",
         "https://massage-salon.example",
@@ -569,7 +573,12 @@ def test_unauthorized_maintenance_request_is_rejected(monkeypatch):
     assert "nincs engedélyezve" in result["message"]
 
 
-def test_database_snapshot_checks_records_relations_and_booking_rule(tmp_path):
+def test_database_snapshot_checks_records_relations_and_booking_rule(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
     source_url = f"sqlite:///{tmp_path / 'source.db'}"
     target_url = f"sqlite:///{tmp_path / 'target.db'}"
     source_engine = create_engine(source_url)
