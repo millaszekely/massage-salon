@@ -221,6 +221,10 @@ def test_controller_restores_to_test_branch(monkeypatch, tmp_path):
         "test-api-key"
     )
     monkeypatch.setenv(
+        "NEON_PROJECT_ID",
+        "test-project-id"
+    )
+    monkeypatch.setenv(
         "NEON_RESTORE_URL",
         "postgresql://test:test@localhost/restore"
     )
