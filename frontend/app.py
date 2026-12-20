@@ -301,48 +301,46 @@ active_for_stats = [
     if appointment["status"] == "booked"
 ]
 
-if active_for_stats:
+# Aktív foglalások száma
+st.metric(
+    "Aktív foglalások száma",
+    len(active_for_stats)
+)
 
-    # Szolgáltatások azonosítója és neve
-    service_names = {
-        service["id"]: service["name"]
-        for service in services
-    }
+# Szolgáltatások azonosítója és neve
+service_names = {
+    service["id"]: service["name"]
+    for service in services
+}
 
-    # Foglalások összeszámolása szolgáltatásonként
-    booking_counts = {}
+# Foglalások összeszámolása szolgáltatásonként
+booking_counts = {}
 
-    for appointment in active_for_stats:
-        service_id = appointment["service_id"]
+for appointment in active_for_stats:
+    service_id = appointment["service_id"]
 
-        service_name = service_names.get(
-            service_id,
-            f"Szolgáltatás #{service_id}"
-        )
+    service_name = service_names.get(
+        service_id,
+        f"Szolgáltatás #{service_id}"
+    )
 
-        booking_counts[service_name] = (
-            booking_counts.get(service_name, 0) + 1
-        )
+    booking_counts[service_name] = (
+        booking_counts.get(service_name, 0) + 1
+    )
 
-    # Adatok átalakítása DataFrame formátumba
+# Diagram
+st.subheader("Foglalások szolgáltatásonként")
+
+if booking_counts:
     chart_data = pd.DataFrame(
         list(booking_counts.items()),
         columns=["Szolgáltatás", "Foglalások száma"]
     )
 
-    # Aktív foglalások száma
-    st.metric(
-        "Aktív foglalások száma",
-        len(active_for_stats)
-    )
+    chart_data = chart_data.set_index("Szolgáltatás")
 
-    # Oszlopdiagram
-    st.subheader("Foglalások szolgáltatásonként")
     st.bar_chart(
-        chart_data,
-        x="Szolgáltatás",
-        y="Foglalások száma"
+        chart_data["Foglalások száma"]
     )
-
 else:
-    st.info("Még nincs elegendő adat a statisztikákhoz.")
+    st.info("Még nincs aktív foglalás.")
