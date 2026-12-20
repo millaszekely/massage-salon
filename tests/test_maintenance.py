@@ -217,6 +217,10 @@ def test_postgres_restore_invalid_url(tmp_path):
 
 def test_controller_restores_to_test_branch(monkeypatch, tmp_path):
     monkeypatch.setenv(
+        "NEON_API_KEY",
+        "test-api-key"
+    )
+    monkeypatch.setenv(
         "NEON_RESTORE_URL",
         "postgresql://test:test@localhost/restore"
     )
@@ -224,6 +228,7 @@ def test_controller_restores_to_test_branch(monkeypatch, tmp_path):
         "NEON_DIRECT_URL",
         "postgresql://test:test@localhost/original"
     )
+    
 
     controller = MaintenanceController()
 
