@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.database import get_session
+from backend.database import get_session, get_write_session
 from backend.models import Customer
 from backend.schemas import CustomerCreate, CustomerOut
 
@@ -26,7 +26,7 @@ def get_customers(session: Session = Depends(get_session)):
 @router.post("/", response_model=CustomerOut, status_code=201)
 def create_customer(
     customer_data: CustomerCreate,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_write_session)
 ):
 
     customer = Customer(

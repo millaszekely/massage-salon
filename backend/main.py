@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from backend.database import Base, engine
+from backend.database import Base, engine, initialize_maintenance_state
 from backend import models
 from backend.routes import services, appointments, customers, masseurs
 
@@ -22,6 +22,7 @@ async def lifespan(app: FastAPI):
 
     # Adatbázistáblák létrehozása
     Base.metadata.create_all(bind=engine)
+    initialize_maintenance_state(engine)
 
     logger.info("Adatbázis inicializálva.")
 
@@ -57,5 +58,6 @@ def root():
 def health_check():
     return {
         "status": "ok",
-        "application": "Masszázs Szalon"
+        "application": "Masszázs Szalon",
+        "write_gate": "database_row_lock_v1",
     }

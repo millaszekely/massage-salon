@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.database import get_session
+from backend.database import get_session, get_write_session
 from backend.models import Appointment
 from backend.schemas import AppointmentCreate, AppointmentOut
 from backend.services.booking_service import BookingService
@@ -17,7 +17,7 @@ router = APIRouter(
 @router.post("/", response_model=AppointmentOut, status_code=201)
 def create_appointment(
     appointment_data: AppointmentCreate,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_write_session)
 ):
 
     booking_service = BookingService(session)
@@ -54,7 +54,7 @@ def get_appointments(session: Session = Depends(get_session)):
 @router.delete("/{appointment_id}")
 def cancel_appointment(
     appointment_id: int,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_write_session)
 ):
 
     appointment = session.get(Appointment, appointment_id)

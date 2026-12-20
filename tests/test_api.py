@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from backend.main import app
-from backend.database import Base, get_session
+from backend.database import Base, get_session, initialize_maintenance_state
 
 
 # Tesztadatbázis 
@@ -17,6 +17,7 @@ def test_api_workflow():
     )
 
     Base.metadata.create_all(bind=test_engine)
+    initialize_maintenance_state(test_engine)
 
     def override_get_session():
         with Session(test_engine) as session:

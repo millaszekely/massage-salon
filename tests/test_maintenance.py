@@ -1,9 +1,15 @@
 import pytest
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import datetime
 
 from maintenance.provider import NeonProvider
 from maintenance.backup import BackupManager
 from maintenance.controller import MaintenanceController
+from backend.database import Base
+from backend.models import Appointment, Customer, Masseur, Service
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 
 
@@ -281,6 +287,18 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
 
     backup_file = tmp_path / "backup.dump"
     backup_file.write_text("test backup")
+    run_state = {
+        "request_id": "TEST-MAINT-001",
+        "source_project_id": "original-project",
+        "phase": "project_created",
+        "replacement_project_id": "replacement-project",
+        "replacement_name": "massage-salon-replacement-test-maint-001",
+        "backup_path": str(backup_file),
+    }
+    controller.load_run_state = MagicMock(return_value=run_state)
+    controller.save_run_state = MagicMock(
+        side_effect=lambda state, **updates: state.update(updates) or state
+    )
 
     controller.backup_manager.create_postgres_backup = MagicMock(
         return_value=backup_file
@@ -300,6 +318,18 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
     controller.get_table_counts = MagicMock(
         return_value={"customers": 2, "appointments": 3}
     )
+    controller.get_database_snapshot = MagicMock(
+        return_value={
+            "customers": [],
+            "masseurs": [],
+            "services": [],
+            "appointments": [],
+            "booking_rule": [],
+        }
+    )
+    controller.verify_deployed_backend = AsyncMock()
+    controller.verify_backend_write_gate = AsyncMock()
+    controller.verify_database_writable = MagicMock()
 
     async def retry_once(operation):
         return await operation()
@@ -315,8 +345,93 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
         "maintenance.controller.set_key",
         MagicMock()
     )
+    monkeypatch.setattr(
+        "maintenance.controller.set_maintenance_mode",
+        MagicMock(),
+    )
 
     return controller
+
+
+@pytest.mark.asyncio
+async def test_verify_deployed_backend_accepts_matching_api_data(monkeypatch):
+    monkeypatch.setenv(
+        "RENDER_BACKEND_URL",
+        "https://massage-salon.example",
+    )
+    response_payloads = [
+        {"status": "ok"},
+        [],
+        [],
+        [],
+        [],
+    ]
+    mock_responses = []
+    for payload in response_payloads:
+        response = MagicMock()
+        response.json.return_value = payload
+        response.raise_for_status.return_value = None
+        mock_responses.append(response)
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.get = AsyncMock(side_effect=mock_responses)
+    controller = MaintenanceController()
+    snapshot = {
+        "customers": [],
+        "masseurs": [],
+        "services": [],
+        "appointments": [],
+    }
+
+    with patch(
+        "maintenance.controller.httpx.AsyncClient",
+        return_value=client,
+    ):
+        await controller.verify_deployed_backend(snapshot)
+
+    assert client.get.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_verify_deployed_backend_rejects_mismatched_api_data(monkeypatch):
+    monkeypatch.setenv(
+        "RENDER_BACKEND_URL",
+        "https://massage-salon.example",
+    )
+    health_response = MagicMock()
+    health_response.json.return_value = {"status": "ok"}
+    health_response.raise_for_status.return_value = None
+    customers_response = MagicMock()
+    customers_response.json.return_value = []
+    customers_response.raise_for_status.return_value = None
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.get = AsyncMock(
+        side_effect=[health_response, customers_response]
+    )
+    controller = MaintenanceController()
+    snapshot = {
+        "customers": [{
+            "id": 1,
+            "name": "Test Customer",
+            "email": "customer@example.invalid",
+            "phone": "+3612345678",
+        }],
+        "masseurs": [],
+        "services": [],
+        "appointments": [],
+    }
+
+    with patch(
+        "maintenance.controller.httpx.AsyncClient",
+        return_value=client,
+    ):
+        with pytest.raises(RuntimeError, match="customers adatoktól"):
+            await controller.verify_deployed_backend(snapshot)
 
 
 @pytest.mark.asyncio
@@ -330,6 +445,7 @@ async def test_replace_database_render_update_failure(
     )
 
     render_mock.deploy_service = AsyncMock()
+    render_mock.wait_for_deploy = AsyncMock(return_value=True)
 
     controller = prepare_replace_database_test(
         monkeypatch, tmp_path, render_mock
@@ -358,6 +474,7 @@ async def test_replace_database_deploy_failure(
     render_mock.deploy_service = AsyncMock(
         side_effect=RuntimeError("Deploy error")
     )
+    render_mock.wait_for_deploy = AsyncMock(return_value=True)
 
     controller = prepare_replace_database_test(
         monkeypatch, tmp_path, render_mock
@@ -374,6 +491,44 @@ async def test_replace_database_deploy_failure(
     render_mock.deploy_service.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_replace_database_verifies_data_and_unlocks_only_after_probe(
+    monkeypatch, tmp_path
+):
+    render_mock = MagicMock()
+    render_mock.update_database_url = AsyncMock(return_value={"success": True})
+    render_mock.deploy_service = AsyncMock(return_value={"id": "deploy-123"})
+    render_mock.wait_for_deploy = AsyncMock(return_value=True)
+    controller = prepare_replace_database_test(
+        monkeypatch, tmp_path, render_mock
+    )
+    run_state = controller.load_run_state.return_value
+    run_state["phase"] = "requested"
+    maintenance_mode = MagicMock()
+    monkeypatch.setattr(
+        "maintenance.controller.set_maintenance_mode",
+        maintenance_mode,
+    )
+
+    result = await controller.replace_database()
+
+    assert result["success"] is True
+    controller.verify_backend_write_gate.assert_awaited_once()
+    controller.verify_deployed_backend.assert_awaited_once()
+    controller.verify_database_writable.assert_called_once_with(
+        "postgresql://test:test@localhost/replacement"
+    )
+    maintenance_mode.assert_any_call(
+        "postgresql://test:test@localhost/original",
+        True,
+    )
+    maintenance_mode.assert_any_call(
+        "postgresql://test:test@localhost/replacement",
+        False,
+    )
+    controller.complete_maintenance_request.assert_called_once()
+
+
 def test_completed_maintenance_request_is_not_replaced(monkeypatch):
     monkeypatch.setenv("NEON_API_KEY", "test-api-key")
     monkeypatch.setenv("NEON_PROJECT_ID", "original-project")
@@ -387,8 +542,6 @@ def test_completed_maintenance_request_is_not_replaced(monkeypatch):
             "completed": True,
         }
     )
-
-    import asyncio
 
     result = asyncio.run(controller.replace_database())
 
@@ -410,9 +563,118 @@ def test_unauthorized_maintenance_request_is_rejected(monkeypatch):
         }
     )
 
-    import asyncio
-
     result = asyncio.run(controller.replace_database())
 
     assert result["success"] is False
     assert "nincs engedélyezve" in result["message"]
+
+
+def test_database_snapshot_checks_records_relations_and_booking_rule(tmp_path):
+    source_url = f"sqlite:///{tmp_path / 'source.db'}"
+    target_url = f"sqlite:///{tmp_path / 'target.db'}"
+    source_engine = create_engine(source_url)
+    target_engine = create_engine(target_url)
+
+    for database_engine in (source_engine, target_engine):
+        Base.metadata.create_all(bind=database_engine)
+        with Session(database_engine) as session:
+            session.add_all([
+                Customer(
+                    id=1,
+                    name="Test Customer",
+                    email="customer@example.invalid",
+                    phone="+3612345678",
+                ),
+                Masseur(id=1, name="Test Masseur", active=True),
+                Service(
+                    id=1,
+                    name="Test Service",
+                    description="Test",
+                    duration=60,
+                    price=10000,
+                    active=True,
+                ),
+                Appointment(
+                    id=1,
+                    customer_id=1,
+                    masseur_id=1,
+                    service_id=1,
+                    start_at=datetime(2027, 1, 1, 10, 0),
+                    status="booked",
+                ),
+                Appointment(
+                    id=2,
+                    customer_id=1,
+                    masseur_id=1,
+                    service_id=1,
+                    start_at=datetime(2027, 1, 1, 11, 0),
+                    status="booked",
+                ),
+            ])
+            session.commit()
+
+    controller = MaintenanceController()
+    source_snapshot = controller.get_database_snapshot(source_url)
+    target_snapshot = controller.get_database_snapshot(target_url)
+
+    assert source_snapshot == target_snapshot
+    assert source_snapshot["appointments"][0]["customer_id"] == 1
+    assert source_snapshot["booking_rule"] == [
+        {"appointment_ids": [1, 2], "overlap": False}
+    ]
+
+    with Session(target_engine) as session:
+        session.get(Service, 1).duration = 90
+        session.commit()
+
+    changed_snapshot = controller.get_database_snapshot(target_url)
+    assert changed_snapshot != source_snapshot
+    assert changed_snapshot["booking_rule"] == [
+        {"appointment_ids": [1, 2], "overlap": True}
+    ]
+
+    source_engine.dispose()
+    target_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_project_creation_does_not_create_duplicate(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "source-project")
+    monkeypatch.setenv(
+        "NEON_DIRECT_URL",
+        "postgresql://test:test@localhost/source",
+    )
+
+    backup_path = tmp_path / "final.dump"
+    backup_path.write_text("test backup")
+    controller = MaintenanceController()
+    controller.load_maintenance_request = MagicMock(
+        return_value={
+            "request_id": "TEST-UNCERTAIN-CREATE",
+            "target_project_id": "source-project",
+            "authorized": True,
+            "completed": False,
+        }
+    )
+    controller.load_run_state = MagicMock(
+        return_value={
+            "request_id": "TEST-UNCERTAIN-CREATE",
+            "source_project_id": "source-project",
+            "phase": "backup_created",
+            "backup_path": str(backup_path),
+            "replacement_name": "massage-salon-replacement-test-uncertain-create",
+            "creation_started": True,
+        }
+    )
+    controller.save_run_state = MagicMock()
+    controller.provider.find_projects_by_name = AsyncMock(return_value=[])
+    controller.provider.create_replacement_project = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="nem egyértelmű"):
+        await controller.replace_database()
+
+    controller.provider.find_projects_by_name.assert_awaited_once()
+    controller.provider.create_replacement_project.assert_not_awaited()

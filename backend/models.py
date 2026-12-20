@@ -11,6 +11,14 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database import Base
 
+
+class MaintenanceState(Base):
+    __tablename__ = "maintenance_state"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
+
+
 class Customer(Base):
     __tablename__ = "customers"
 

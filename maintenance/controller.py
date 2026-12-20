@@ -1,19 +1,28 @@
 import logging
+import tempfile
+import uuid
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from maintenance.provider import NeonProvider, RenderProvider
 from maintenance.backup import BackupManager
 
-from backend.database import DB_PATH
+from backend.database import DB_PATH, set_maintenance_mode
+from backend.models import Appointment, Customer, Masseur, Service
+from backend.services.booking_service import intervals_overlap, normalize_datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import create_engine, text
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 import asyncio
 import json
 
 import os
 from dotenv import load_dotenv, set_key
+import httpx
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = BASE_DIR / ".env"
@@ -22,6 +31,13 @@ load_dotenv(ENV_FILE)
 
 
 logger = logging.getLogger(__name__)
+
+DATABASE_MODELS = {
+    "customers": Customer,
+    "masseurs": Masseur,
+    "services": Service,
+    "appointments": Appointment,
+}
 
 
 class MaintenanceController:
@@ -170,6 +186,281 @@ class MaintenanceController:
 
         return counts
 
+    @staticmethod
+    def _record_value(value):
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return value
+
+    @classmethod
+    def _booking_rule_results(cls, tables: dict) -> list[dict]:
+        services = {
+            row["id"]: row["duration"]
+            for row in tables["services"]
+        }
+        appointments = [
+            row for row in tables["appointments"]
+            if row["status"] == "booked"
+        ]
+        results = []
+
+        for index, first in enumerate(appointments):
+            first_start = normalize_datetime(
+                datetime.fromisoformat(first["start_at"])
+            )
+            first_end = first_start + timedelta(
+                minutes=services[first["service_id"]]
+            )
+
+            for second in appointments[index + 1:]:
+                if second["masseur_id"] != first["masseur_id"]:
+                    continue
+
+                second_start = normalize_datetime(
+                    datetime.fromisoformat(second["start_at"])
+                )
+                second_end = second_start + timedelta(
+                    minutes=services[second["service_id"]]
+                )
+                results.append({
+                    "appointment_ids": [first["id"], second["id"]],
+                    "overlap": intervals_overlap(
+                        first_start,
+                        first_end,
+                        second_start,
+                        second_end,
+                    ),
+                })
+
+        return results
+
+    def get_database_snapshot(self, database_url: str) -> dict:
+        """Reads complete application rows and their booking-rule outcomes."""
+
+        snapshot = {}
+        snapshot_engine = create_engine(database_url)
+        try:
+            with Session(snapshot_engine) as session:
+                for table_name, model in DATABASE_MODELS.items():
+                    columns = [column.key for column in model.__table__.columns]
+                    rows = session.scalars(
+                        select(model).order_by(model.id)
+                    ).all()
+                    snapshot[table_name] = [
+                        {
+                            column: self._record_value(getattr(row, column))
+                            for column in columns
+                        }
+                        for row in rows
+                    ]
+        finally:
+            snapshot_engine.dispose()
+
+        customer_ids = {row["id"] for row in snapshot["customers"]}
+        masseur_ids = {row["id"] for row in snapshot["masseurs"]}
+        service_ids = {row["id"] for row in snapshot["services"]}
+
+        for appointment in snapshot["appointments"]:
+            if (
+                appointment["customer_id"] not in customer_ids
+                or appointment["masseur_id"] not in masseur_ids
+                or appointment["service_id"] not in service_ids
+            ):
+                raise RuntimeError(
+                    "Az adatbázisban hibás foglalási kapcsolat található."
+                )
+
+        snapshot["booking_rule"] = self._booking_rule_results(snapshot)
+        return snapshot
+
+    @staticmethod
+    def _api_datetime(value: str) -> str:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed.isoformat()
+
+    async def verify_deployed_backend(self, snapshot: dict) -> None:
+        """Checks API data from the newly deployed backend against the restore."""
+
+        backend_url = os.getenv("RENDER_BACKEND_URL")
+        if not backend_url:
+            raise ValueError("Hiányzik a RENDER_BACKEND_URL konfiguráció.")
+
+        expected_fields = {
+            "customers": ("id", "name", "email", "phone"),
+            "masseurs": ("id", "name", "active"),
+            "services": (
+                "id", "name", "description", "duration", "price", "active"
+            ),
+            "appointments": (
+                "id", "customer_id", "masseur_id", "service_id",
+                "start_at", "status",
+            ),
+        }
+        paths = {
+            "customers": "/customers/",
+            "masseurs": "/masseurs/",
+            "services": "/services/",
+            "appointments": "/appointments/",
+        }
+
+        async with httpx.AsyncClient(
+            base_url=backend_url.rstrip("/"),
+            timeout=20.0,
+        ) as client:
+            health = await client.get("/health")
+            health.raise_for_status()
+            if health.json().get("status") != "ok":
+                raise RuntimeError("A telepített backend nem egészséges.")
+
+            for table, path in paths.items():
+                response = await client.get(path)
+                response.raise_for_status()
+                actual_rows = response.json()
+                expected_rows = snapshot[table]
+
+                if table == "masseurs":
+                    expected_rows = [
+                        row for row in expected_rows if row["active"]
+                    ]
+                elif table == "services":
+                    expected_rows = [
+                        row for row in expected_rows if row["active"]
+                    ]
+
+                expected = [
+                    {
+                        field: (
+                            self._api_datetime(row[field])
+                            if field == "start_at"
+                            else row[field]
+                        )
+                        for field in expected_fields[table]
+                    }
+                    for row in expected_rows
+                ]
+                actual = [
+                    {
+                        field: (
+                            self._api_datetime(row[field])
+                            if field == "start_at"
+                            else row[field]
+                        )
+                        for field in expected_fields[table]
+                    }
+                    for row in actual_rows
+                ]
+                expected.sort(key=lambda row: row["id"])
+                actual.sort(key=lambda row: row["id"])
+
+                if actual != expected:
+                    raise RuntimeError(
+                        "A telepített backend adatai eltérnek a visszaállított "
+                        f"{table} adatoktól."
+                    )
+
+        logger.info(
+            "A Render API tartalma ellenőrizve. Rekordszámok: %s",
+            {table: len(snapshot[table]) for table in DATABASE_MODELS},
+        )
+
+    async def verify_backend_write_gate(self) -> None:
+        """Refuses to pause writes until the guarded API release is deployed."""
+
+        backend_url = os.getenv("RENDER_BACKEND_URL")
+        if not backend_url:
+            raise ValueError("Hiányzik a RENDER_BACKEND_URL konfiguráció.")
+
+        async with httpx.AsyncClient(
+            base_url=backend_url.rstrip("/"),
+            timeout=15.0,
+        ) as client:
+            response = await client.get("/health")
+            response.raise_for_status()
+            health = response.json()
+
+        if health.get("write_gate") != "database_row_lock_v1":
+            raise RuntimeError(
+                "A Render backend még nem tartalmazza a karbantartási "
+                "írásvédelmet; előbb telepítsd az új API-verziót."
+            )
+
+    @staticmethod
+    def verify_database_writable(database_url: str) -> None:
+        """Performs a rolled-back application-table insert as a write probe."""
+
+        probe_engine = create_engine(database_url)
+        try:
+            with Session(probe_engine) as session:
+                probe = Customer(
+                    name="Maintenance write probe",
+                    email=f"maintenance-{uuid.uuid4()}@example.invalid",
+                    phone="+0000000000",
+                )
+                session.add(probe)
+                session.flush()
+                if probe.id is None:
+                    raise RuntimeError("A próbaírás nem kapott adatbázis-azonosítót.")
+                session.rollback()
+        finally:
+            probe_engine.dispose()
+
+    @staticmethod
+    def run_state_path() -> Path:
+        return BASE_DIR / "maintenance" / "run_state.json"
+
+    def load_run_state(self, request_id: str) -> dict | None:
+        path = self.run_state_path()
+        if not path.exists():
+            return None
+
+        with path.open("r", encoding="utf-8") as file:
+            state = json.load(file)
+
+        if state.get("request_id") != request_id:
+            if state.get("phase") != "completed":
+                raise RuntimeError(
+                    "Egy másik karbantartási futás nincs lezárva."
+                )
+            return None
+
+        return state
+
+    def save_run_state(self, state: dict, **updates) -> dict:
+        state.update(updates)
+        path = self.run_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+        ) as file:
+            json.dump(state, file, indent=2, ensure_ascii=False)
+            temporary_path = Path(file.name)
+
+        temporary_path.replace(path)
+        return state
+
+    @staticmethod
+    def _phase_reached(state: dict, phase: str) -> bool:
+        phases = (
+            "requested",
+            "writes_paused",
+            "backup_created",
+            "project_created",
+            "restored",
+            "verified",
+            "backend_updated",
+            "deployed",
+            "backend_verified",
+            "write_probe_passed",
+            "completed",
+        )
+        return phases.index(state["phase"]) >= phases.index(phase)
+
     async def retry_operation(
         self,
         operation,
@@ -283,194 +574,202 @@ class MaintenanceController:
                 "Engedélyezett karbantartási kérés: %s",
                 request["request_id"]
             )
-            # 1. Biztonsági mentés készítése
-            backup_path = self.backup_manager.create_postgres_backup()
-
-            logger.info("Biztonsági mentés elkészült.")
-
-            # 2. Meglévő új projekt ellenőrzése
-            new_project_id = os.getenv(
-                "NEON_REPLACEMENT_PROJECT_ID"
-            )
-
-            if not new_project_id:
-
-                # Új projekt létrehozása
-                result = await self.provider.create_replacement_project(
-                    "luna-salon-replacement"
+            source_database_url = os.getenv("NEON_DIRECT_URL")
+            source_project_id = os.getenv("NEON_PROJECT_ID")
+            if not source_database_url or not source_project_id:
+                raise ValueError(
+                    "Hiányzik a forrás Neon projekt vagy adatbázis URL."
                 )
 
-                project = result.get("project", {})
-                new_project_id = project.get("id")
+            run = self.load_run_state(request["request_id"])
+            if run is None:
+                run = {
+                    "request_id": request["request_id"],
+                    "source_project_id": source_project_id,
+                    "phase": "requested",
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                }
+                self.save_run_state(run)
+            elif run.get("source_project_id") != source_project_id:
+                raise RuntimeError(
+                    "A mentett karbantartási futás forrása eltér az aktuális projekttől."
+                )
 
+            if run["phase"] == "completed":
+                if not request.get("completed"):
+                    self.complete_maintenance_request(request)
+                return {
+                    "success": True,
+                    "project_id": run["active_project_id"],
+                    "message": "Ez a karbantartási futás már sikeresen befejeződött.",
+                }
+
+            if not self._phase_reached(run, "writes_paused"):
+                await self.verify_backend_write_gate()
+                set_maintenance_mode(source_database_url, True)
+                self.save_run_state(run, phase="writes_paused")
+                logger.info("Az adatbázis-írások karbantartási zárral letiltva.")
+
+            backup_path = Path(run["backup_path"]) if run.get("backup_path") else None
+            if backup_path is None or not backup_path.is_file():
+                if self._phase_reached(run, "backup_created"):
+                    raise FileNotFoundError(
+                        "A korábban nyilvántartott végső mentés nem található; "
+                        "a karbantartás aktív marad."
+                    )
+                backup_path = await asyncio.to_thread(
+                    self.backup_manager.create_postgres_backup
+                )
+                self.save_run_state(
+                    run,
+                    phase="backup_created",
+                    backup_path=str(backup_path.resolve()),
+                )
+            logger.info("Végső biztonsági mentés: %s", backup_path)
+
+            replacement_name = run.get("replacement_name")
+            if not replacement_name:
+                request_slug = re.sub(
+                    r"[^a-z0-9-]+",
+                    "-",
+                    request["request_id"].lower(),
+                ).strip("-")
+                replacement_name = f"massage-salon-replacement-{request_slug}"
+                self.save_run_state(run, replacement_name=replacement_name)
+
+            new_project_id = run.get("replacement_project_id")
+            if not new_project_id and run.get("creation_started"):
+                matches = await self.provider.find_projects_by_name(
+                    replacement_name
+                )
+                if len(matches) != 1:
+                    raise RuntimeError(
+                        "A félbeszakadt Neon-projektlétrehozás állapota "
+                        "nem egyértelmű; nem indul újabb létrehozás."
+                    )
+                new_project_id = matches[0].get("id")
                 if not new_project_id:
                     raise RuntimeError(
-                        "Az új projekt azonosítója nem érkezett meg."
+                        "A Neon-projekt egyeztetése nem adott projektazonosítót."
                     )
+                self.save_run_state(
+                    run,
+                    phase="project_created",
+                    replacement_project_id=new_project_id,
+                )
 
-                # Az azonosító mentése, hogy újrapróbálkozáskor
-                # ne hozzunk létre még egy projektet.
+            if not new_project_id:
+                self.save_run_state(run, creation_started=True)
+                result = await self.provider.create_replacement_project(
+                    replacement_name
+                )
+                new_project_id = result.get("project", {}).get("id")
+                if not new_project_id:
+                    raise RuntimeError(
+                        "Az új Neon-projekt azonosítója nem érkezett meg."
+                    )
+                self.save_run_state(
+                    run,
+                    phase="project_created",
+                    replacement_project_id=new_project_id,
+                )
                 set_key(
                     str(ENV_FILE),
                     "NEON_REPLACEMENT_PROJECT_ID",
                     new_project_id,
                 )
 
-                logger.info("Új Neon-projekt létrehozva.")
+            if new_project_id == source_project_id:
+                raise ValueError("Az új projekt nem lehet a forrásprojekt.")
 
-            # 3. Kapcsolati adatok lekérése
             details = await self.retry_operation(
                 lambda: self.provider.get_project_connection_details(
                     new_project_id
                 )
             )
-
             new_database_url = details["uri"]
-                        # Biztonsági ellenőrzés
-            original_database_url = os.getenv("NEON_DIRECT_URL")
+            if (
+                not new_database_url.startswith("postgresql://")
+                or new_database_url == source_database_url
+            ):
+                raise ValueError("Érvénytelen vagy azonos céladatbázis-kapcsolat.")
 
-            if not original_database_url:
-                raise ValueError(
-                    "Hiányzik az eredeti adatbázis kapcsolati URL-je."
+            source_snapshot = self.get_database_snapshot(source_database_url)
+            if not self._phase_reached(run, "restored"):
+                await self.retry_operation(
+                    lambda: asyncio.to_thread(
+                        self.backup_manager.restore_postgres_backup,
+                        str(backup_path),
+                        new_database_url,
+                    )
                 )
+                self.save_run_state(run, phase="restored")
 
-            if new_project_id == os.getenv("NEON_PROJECT_ID"):
-                raise ValueError(
-                    "Az új projekt nem lehet az eredeti projekt."
-                )
-
-            if new_database_url == original_database_url:
-                raise ValueError(
-                    "A visszaállítás célja nem lehet az eredeti adatbázis."
-                )
-
-            if not new_database_url.startswith("postgresql://"):
-                raise ValueError(
-                    "Érvénytelen új adatbázis-kapcsolat."
-                )
-
-            # 4. Mentés visszaállítása az új adatbázisba
-            await self.retry_operation(
-                lambda: asyncio.to_thread(
-                    self.backup_manager.restore_postgres_backup,
-                    str(backup_path),
-                    new_database_url,
-                )
-            )
-
-            logger.info("Adatbázis visszaállítása sikeres.")
-
-            # 5. Eredeti és új adatbázis ellenőrzése
-
-            original_database_url = os.getenv("NEON_DIRECT_URL")
-
-            if not original_database_url:
-                raise ValueError(
-                    "Hiányzik az eredeti adatbázis kapcsolati URL-je."
-                )
-
-            original_counts = self.get_table_counts(
-                original_database_url
-            )
-
-            new_counts = self.get_table_counts(
-                new_database_url
-            )
-
-            if original_counts != new_counts:
+            target_snapshot = self.get_database_snapshot(new_database_url)
+            if source_snapshot != target_snapshot:
                 raise RuntimeError(
-                    "Az adatbázisok rekordszámai nem egyeznek! "
-                    f"Eredeti: {original_counts}, "
-                    f"Új: {new_counts}"
+                    "A visszaállított adatok, kapcsolatok vagy foglalási "
+                    "szabály eredménye eltér a forrásadatbázistól."
                 )
-
+            self.save_run_state(run, phase="verified")
             logger.info(
-                "Az adatbázisok ellenőrzése sikeres: %s",
-                new_counts
-            )
-            # 6. Kapcsolati URL mentése a konfigurációba
-            set_key(
-                str(ENV_FILE),
-                "NEON_NEW_DATABASE_URL",
-                new_database_url,
+                "A teljes adattartalom és a foglalási szabály ellenőrizve."
             )
 
-            # 7. Render adatbáziskapcsolat frissítése
             render_provider = RenderProvider()
-
+            render_updated = False
+            deploy_started = False
             try:
                 await render_provider.update_database_url(new_database_url)
-
-                logger.info(
-                    "A Render DATABASE_URL sikeresen frissítve."
-                )
-
-            except Exception as error:
-                logger.exception(
-                    "A Render adatbáziskapcsolat frissítése sikertelen."
-                )
-
-                return {
-                    "success": False,
-                    "database_restored": True,
-                    "render_updated": False,
-                    "project_id": new_project_id,
-                    "message": f"Az új adatbázis elkészült, de a Render frissítése sikertelen: {error}",
-                }
-
-            # 8. Új deploy indítása és ellenőrzése
-            try:
+                render_updated = True
+                self.save_run_state(run, phase="backend_updated")
                 deploy_result = await render_provider.deploy_service()
-
+                deploy_started = True
                 deploy_id = deploy_result.get("id")
-
                 if not deploy_id:
                     raise RuntimeError(
                         "A Render API nem adott vissza deploy azonosítót."
                     )
-
-                logger.info(
-                    "Render deploy elindítva. Azonosító: %s",
-                    deploy_id
-                )
-
-                deploy_success = await render_provider.wait_for_deploy(
-                    deploy_id
-                )
-
-                if not deploy_success:
+                self.save_run_state(run, phase="backend_updated", deploy_id=deploy_id)
+                if not await render_provider.wait_for_deploy(deploy_id):
                     return {
                         "success": False,
                         "database_restored": True,
                         "render_updated": True,
-                        "deploy_started": True,
                         "deploy_completed": False,
                         "project_id": new_project_id,
-                        "message": "A deploy nem fejeződött be sikeresen."
+                        "message": "A deploy sikertelen; a karbantartási zár aktív maradt.",
                     }
-
-                logger.info("A Render deploy sikeresen befejeződött.")
-
+                self.save_run_state(run, phase="deployed")
             except Exception as error:
-                logger.exception("A Render deploy sikertelen.")
-
+                logger.exception("Render átállás sikertelen; az írási zár aktív marad.")
                 return {
                     "success": False,
                     "database_restored": True,
-                    "render_updated": True,
-                    "deploy_started": False,
+                    "render_updated": render_updated,
+                    "deploy_started": deploy_started,
                     "project_id": new_project_id,
-                    "message": f"Render deploy hiba: {error}"
+                    "message": f"Render átállási hiba: {error}",
                 }
 
-            # 9. Karbantartási kérés teljesítése
+            await self.verify_deployed_backend(target_snapshot)
+            self.save_run_state(run, phase="backend_verified")
+            self.verify_database_writable(new_database_url)
+            self.save_run_state(
+                run,
+                phase="write_probe_passed",
+                active_project_id=new_project_id,
+            )
+
+            set_maintenance_mode(new_database_url, False)
+            self.save_run_state(run, phase="completed")
             self.complete_maintenance_request(request)
 
             return {
                 "success": True,
                 "project_id": new_project_id,
                 "database": details["database_name"],
-                "message": "Az adatbázis sikeresen lecserélve."
+                "message": "Az adatbáziscsere és minden utóellenőrzés sikeres.",
             }
         except Exception:
             logger.exception(

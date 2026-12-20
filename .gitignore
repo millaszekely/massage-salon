@@ -21,6 +21,8 @@ env/
 # Backups
 backups/
 *.dump
+maintenance/maintenance_state.json
+maintenance/run_state.json
 
 # IDE
 .vscode/

@@ -156,6 +156,47 @@ class NeonProvider:
 
         return result
 
+    async def find_projects_by_name(self, project_name: str) -> list[dict]:
+        """Finds exact-name projects to reconcile an uncertain create request."""
+
+        organization_id = os.getenv("NEON_ORGANIZATION_ID")
+        if not organization_id:
+            raise ValueError(
+                "Hiányzik a NEON_ORGANIZATION_ID konfiguráció."
+            )
+
+        projects = []
+        cursor = None
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for _ in range(10):
+                params = {"org_id": organization_id, "limit": 100}
+                if cursor:
+                    params["cursor"] = cursor
+
+                response = await client.get(
+                    f"{self.BASE_URL}/projects",
+                    headers=self.headers,
+                    params=params,
+                )
+                response.raise_for_status()
+                result = response.json()
+
+                projects.extend(
+                    project
+                    for project in result.get("projects", [])
+                    if project.get("name") == project_name
+                )
+
+                cursor = result.get("pagination", {}).get("cursor")
+                if not cursor:
+                    return projects
+
+        raise RuntimeError(
+            "A Neon-projektek listázása nem fejeződött be; "
+            "az erőforrás állapota bizonytalan."
+        )
+
     async def get_connection_uri(
         self,
         project_id: str,

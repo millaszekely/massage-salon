@@ -127,10 +127,18 @@ A mentés formátuma PostgreSQL esetén `pg_dump --format=custom` fájl a `backu
 mappában, helyi SQLite esetén a mentett fájl másolata. A mentés független, naplózott
 helyre kerül, és tartalmazza a létrehozás időpontját és forrásazonosítót.
 
+Éles adatbáziscserénél először telepítse Renderre azt a backend-verziót, amely a
+`/health` válaszban `write_gate: "database_row_lock_v1"` mezőt ad. A karbantartó ezt
+ellenőrzi, és enélkül nem kezdi meg az írások lezárását. A `.env` fájlban a
+`RENDER_BACKEND_URL` értéke a Render backend címe legyen.
+
 Félbeszakadt csere folytatása: először ellenőrizze a mentés és a
 `maintenance_state.json` állapotát. A vezérlő nem hoz új projektet, ha a
 `NEON_REPLACEMENT_PROJECT_ID` már rögzített. Sikertelen átállásnál a karbantartási
-állapot aktív marad, és csak másik ellenőrzött futás folytathatja.
+állapot aktív marad, és csak az ellenőrzött futás folytathatja. Ne indítsa el a
+karbantartót korábban jóváhagyott vagy ismeretlen tartalmú
+`maintenance/maintenance_state.json` fájllal; az adatbáziscsere valós Neon- és
+Render-erőforrásokat módosít. A kérés- és futásállapot-fájlok nincsenek Gitbe véve.
 
 ## GitHub Actions és hibajavítás igazolása
 
@@ -138,14 +146,28 @@ A [python-tests.yml](/home/sz-kely-kamilla/Documents/Egyetem/Masszázs%20szalon/
 munkafolyamat minden `push` és `pull_request` esetén Python 3.12-t állít be,
 telepíti a függőségeket és lefuttatja a közös pytest csomagot.
 
-A beadásban a CI-futtatás dokumentálásának szabályos menete: egy meglévő tesztet
-szándékosan hibás elvárt eredménnyel vagy kóddal futtatni kell, rögzíteni a sikertelen
-GitHub Actions-futás URL-jét, majd visszaállítani a helyes kódot és rögzíteni a sikeres
-futás URL-jét. A helyes leadott állapotban minden teszt sikertesen fut.
+### Dokumentált CI-hibajavítás
 
-Mivel a GitHub Actions-futási URL-ek csak a tároló feltöltése után és a workflow
-ellenőrzésekor érhetők el, ezeket a végleges GitHub leadáskor kell a README megfelelő
-szakaszaiba beilleszteni. A hibás változatot nem szabad felhős alkalmazáshoz kapcsolni.
+1. A [f003b71](https://github.com/millaszekely/massage-salon/commit/f003b71)
+   commitban bekerült a GitHub Actions workflow. A hozzá tartozó
+   [50592295823](https://github.com/millaszekely/massage-salon/actions/runs/50592295823)
+   futás sikertelen volt: a `test_controller_restores_to_test_branch` teszt
+   a karbantartási vezérlő létrehozásakor nem kapott mockolt Neon API-kulcsot.
+2. A [2214f7d](https://github.com/millaszekely/massage-salon/commit/2214f7d)
+   javításban a teszt a `NEON_API_KEY` értékét mockolta. A
+   [50592853386](https://github.com/millaszekely/massage-salon/actions/runs/50592853386)
+   futás még sikertelen volt, mert hiányzott a mockolt `NEON_PROJECT_ID`.
+3. A [2b0e72d](https://github.com/millaszekely/massage-salon/commit/2b0e72d)
+   javítás beállította a hiányzó projektazonosítót is. Ezt követően a
+   [50593096692](https://github.com/millaszekely/massage-salon/actions/runs/50593096692)
+   futás sikeres lett.
+4. A későbbi [fead854](https://github.com/millaszekely/massage-salon/commit/fead854)
+   és [c71eb05](https://github.com/millaszekely/massage-salon/commit/c71eb05)
+   commitokhoz tartozó
+   [50594582839](https://github.com/millaszekely/massage-salon/actions/runs/50594582839)
+   és
+   [50602489051](https://github.com/millaszekely/massage-salon/actions/runs/50602489051)
+   futások szintén sikeresek.
 
 ## Felhős telepítés
 
@@ -157,9 +179,20 @@ A rendeltetésszerű leadás:
 
 A tényleges URL-eket a telepítés után kell rögzíteni:
 
-- Streamlit frontend: `<STREAMLIT_APP_URL>`
-- Render backend: `<RENDER_BACKEND_URL>`
+- Streamlit frontend: https://massage-salon-rltuykmq8rn6ktwncvenpz.streamlit.app/
+- Render backend: https://massage-salon-24pi.onrender.com/
 - Aktív Neon projektazonosító: a `.env`-ből, Gitbe nem kerülhet.
+
+Ellenőrzés 2026-12-20:
+
+- A Render `/health` végpont `{"status":"ok","application":"Masszázs Szalon"}`
+  választ adott. A karbantartási zárat támogató telepítés ezen felül
+  `write_gate: "database_row_lock_v1"` mezőt is ad.
+- A telepített Render backend `/services/` végpontja visszaolvasta a Neon/PostgreSQL
+  fiktív kezdeti szolgáltatási adatot.
+- A Streamlit alkalmazás elérési URL-je aktivált; a böngésző első megnyitáskor
+  Streamlit Cloud-hitelesítési átirányítást használhat. A bemutatóhoz és az oktatói
+  ellenőrzéshez biztosítani kell a szolgáltatáson belüli hozzáférést.
 
 A backend újraindításakor és újratelepítésekor a Neon PostgreSQL-adatbázis marad meg.
 SQLite fájl kizárólag helyi fejlesztéshez vagy teszteléshez használható.

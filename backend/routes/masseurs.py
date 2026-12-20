@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.database import get_session
+from backend.database import get_session, get_write_session
 from backend.models import Masseur
 from backend.schemas import MasseurCreate, MasseurOut
 
@@ -26,7 +26,7 @@ def get_masseurs(session: Session = Depends(get_session)):
 @router.post("/", response_model=MasseurOut, status_code=201)
 def create_masseur(
     masseur_data: MasseurCreate,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_write_session)
 ):
 
     masseur = Masseur(

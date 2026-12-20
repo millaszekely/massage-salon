@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.database import get_session
+from backend.database import get_session, get_write_session
 from backend.models import Service
 from backend.schemas import ServiceCreate, ServiceOut
 
@@ -28,7 +28,7 @@ def get_services(session: Session = Depends(get_session)):
 @router.post("/", response_model=ServiceOut, status_code=201)
 def create_service(
     service_data: ServiceCreate,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_write_session)
 ):
 
     service = Service(
