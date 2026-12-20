@@ -160,11 +160,19 @@ telepíti a függőségeket és lefuttatja a közös pytest csomagot.
 
 ### Dokumentált CI-hibajavítás
 
-Az alábbi korábbi sikertelen futások a tesztkörnyezetből hiányzó mockolt
-Neon-konfiguráció miatt buktak el. Ez hibajavítási előzmény, de önmagában nem
-igazolja a PDF 4.4. pontjában kért, szándékosan előidézett alkalmazáshibát. Ahhoz
-külön, felhős telepítéshez nem kapcsolt ágon kell dokumentálni egy meglévő teszt által
-jelzett hibát, a javítást és a javított zöld futást.
+Szándékos, külön `ci-demo-maintenance` ágon végzett hibafeltárási próba:
+
+- A [7b515ec](https://github.com/millaszekely/massage-salon/commit/7b515ec)
+  commit szándékosan zárt intervallumként kezelte a foglalás végét. A már meglévő
+  paraméterezett teszt az egymás után következő foglalásnál hibát jelzett:
+  [sikertelen CI-futás](https://github.com/millaszekely/massage-salon/actions/runs/50610796736).
+- A javítás visszaállította a félig nyitott intervallum feltételét (`<`), így a
+  pontosan egymás után kezdődő foglalások nem ütköznek. A [e4635c3](https://github.com/millaszekely/massage-salon/commit/e4635c3)
+  javító commit [sikeres CI-futása](https://github.com/millaszekely/massage-salon/actions/runs/50611046166)
+  minden tesztet lefuttatott. Helyben a teljes csomag eredménye 40 sikeres teszt.
+
+A korábbi sikertelen futások a tesztkörnyezetből hiányzó mockolt Neon-konfiguráció
+miatt buktak el; ezek nem a szándékosan előidézett hibafeltárási próba részei.
 
 1. A [f003b71](https://github.com/millaszekely/massage-salon/commit/f003b71)
    commitban bekerült a GitHub Actions workflow. A hozzá tartozó
