@@ -4,6 +4,8 @@ import requests
 import streamlit as st
 import pandas as pd
 
+import altair as alt
+
 
 # API kapcsolat
 API_URL = os.getenv(
@@ -338,10 +340,21 @@ if booking_counts:
     )
 
     chart_data = chart_data.set_index("Szolgáltatás")
+    chart = alt.Chart(chart_data.reset_index()).mark_bar().encode(
+        x=alt.X(
+            "Foglalások száma:Q",
+            scale=alt.Scale(domain=[0, max(booking_counts.values()) + 1]),
+            axis=alt.Axis(tickMinStep=1, format="d")
+        ),
+        y=alt.Y(
+            "Szolgáltatás:N",
+            sort="-x"
+        )
+    )
 
-    st.bar_chart(
-        chart_data,
-        horizontal=True
+    st.altair_chart(
+        chart, 
+        use_container_width=True
     )
 else:
     st.info("Még nincs aktív foglalás.")
