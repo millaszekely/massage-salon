@@ -1,7 +1,10 @@
 import logging
+import hashlib
+import os
+import re
+import shutil
 import tempfile
 import uuid
-import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,7 +23,6 @@ from sqlalchemy.orm import Session
 import asyncio
 import json
 
-import os
 from dotenv import load_dotenv, set_key
 import httpx
 
@@ -523,7 +525,195 @@ class MaintenanceController:
             temporary_path = Path(file.name)
 
         temporary_path.replace(path)
+        if "phase" in updates:
+            self.record_replacement_event(
+                state["request_id"],
+                "phase",
+                phase=state["phase"],
+            )
         return state
+
+    @staticmethod
+    def audit_log_path() -> Path:
+        return BASE_DIR / "maintenance" / "logs" / "replacement.jsonl"
+
+    def record_replacement_event(
+        self,
+        request_id: str,
+        event: str,
+        *,
+        phase: str | None = None,
+        check: str | None = None,
+        result: str | None = None,
+        metrics: dict[str, int] | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        """Append a secret-free, durable replacement event."""
+
+        allowed_events = {
+            "started",
+            "phase",
+            "preflight",
+            "succeeded",
+            "failed",
+        }
+        allowed_phases = {
+            "requested",
+            "writes_paused",
+            "backup_created",
+            "project_created",
+            "restored",
+            "verified",
+            "backend_updated",
+            "deployed",
+            "backend_verified",
+            "write_probe_passed",
+            "completed",
+        }
+        allowed_checks = {"backup_storage", "neon_project_quota"}
+        allowed_metric_names = {
+            "project_count",
+            "maximum_projects",
+            "database_size_bytes",
+            "available_bytes",
+            "required_bytes",
+        }
+        if event not in allowed_events or (
+            phase is not None and phase not in allowed_phases
+        ):
+            raise ValueError("Érvénytelen karbantartási naplóesemény.")
+        if (
+            check is not None and check not in allowed_checks
+        ) or (result is not None and result not in {"passed", "failed"}):
+            raise ValueError("Érvénytelen előellenőrzési naplóadat.")
+        if metrics is not None and (
+            not metrics.keys() <= allowed_metric_names
+            or any(not isinstance(value, int) or value < 0 for value in metrics.values())
+        ):
+            raise ValueError("Érvénytelen mérési adat a karbantartási naplóban.")
+        if error_type is not None and not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9]{0,80}",
+            error_type,
+        ):
+            raise ValueError("Érvénytelen hibatípus a karbantartási naplóban.")
+
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,80}", request_id):
+            safe_request_id = request_id
+        else:
+            safe_request_id = hashlib.sha256(
+                request_id.encode("utf-8")
+            ).hexdigest()[:16]
+
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "request_id": safe_request_id,
+            "event": event,
+        }
+        if phase is not None:
+            entry["phase"] = phase
+        if check is not None:
+            entry["check"] = check
+        if result is not None:
+            entry["result"] = result
+        if metrics is not None:
+            entry["metrics"] = metrics
+        if error_type is not None:
+            entry["error_type"] = error_type
+
+        path = self.audit_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            path,
+            os.O_APPEND | os.O_CREAT | os.O_WRONLY,
+            0o600,
+        )
+        with os.fdopen(descriptor, "a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=True) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+
+    @staticmethod
+    def _configured_project_limit() -> int:
+        value = os.getenv("NEON_MAX_PROJECTS")
+        if value is None:
+            raise ValueError(
+                "A Neon-projektkvóta ellenőrzéséhez állítsa be a "
+                "NEON_MAX_PROJECTS értékét a fiók tényleges projektlimitjére."
+            )
+        try:
+            maximum = int(value)
+        except ValueError as error:
+            raise ValueError(
+                "A NEON_MAX_PROJECTS értéke egész szám legyen."
+            ) from error
+        if maximum < 1:
+            raise ValueError(
+                "A NEON_MAX_PROJECTS értékének legalább 1-nek kell lennie."
+            )
+        return maximum
+
+    async def check_neon_project_quota(self) -> dict[str, int]:
+        """Fail closed if the configured Neon project quota is exhausted."""
+
+        maximum = self._configured_project_limit()
+        projects = await self.provider.list_projects()
+        project_count = len(projects)
+        if project_count + 1 > maximum:
+            raise RuntimeError(
+                "A Neon-projektkvóta nem engedélyez új projektet "
+                f"({project_count}/{maximum} aktív projekt)."
+            )
+        logger.info(
+            "Neon projektkvóta ellenőrizve: %s/%s projekt használatban.",
+            project_count,
+            maximum,
+        )
+        return {
+            "project_count": project_count,
+            "maximum_projects": maximum,
+        }
+
+    def check_backup_storage(self, database_url: str) -> dict[str, int]:
+        """Check conservative local free-space needs before pausing writes."""
+
+        engine = create_engine(database_url)
+        try:
+            with engine.connect() as connection:
+                database_size = connection.execute(
+                    text("SELECT pg_database_size(current_database())")
+                ).scalar_one()
+        finally:
+            engine.dispose()
+
+        if not isinstance(database_size, int) or database_size < 0:
+            raise RuntimeError(
+                "Nem sikerült megbízhatóan meghatározni az adatbázis méretét."
+            )
+
+        backup_directory = self.backup_manager.backup_directory.resolve()
+        backup_directory.mkdir(parents=True, exist_ok=True)
+        available_bytes = shutil.disk_usage(backup_directory).free
+        required_bytes = database_size + max(
+            database_size // 5,
+            128 * 1024 * 1024,
+        )
+        if available_bytes < required_bytes:
+            raise OSError(
+                "Nincs elegendő szabad tárhely a végső mentéshez "
+                f"({available_bytes} bájt szabad, legalább "
+                f"{required_bytes} bájt szükséges)."
+            )
+        logger.info(
+            "Mentési tárhely ellenőrizve: %s bájt szabad, "
+            "%s bájt becsült igény.",
+            available_bytes,
+            required_bytes,
+        )
+        return {
+            "database_size_bytes": database_size,
+            "available_bytes": available_bytes,
+            "required_bytes": required_bytes,
+        }
 
     @staticmethod
     def _phase_reached(state: dict, phase: str) -> bool:
@@ -566,25 +756,52 @@ class MaintenanceController:
                 await asyncio.sleep(2 ** attempt)
 
     def start_scheduler(self):
-        """Elindítja az időzített adatbázis-ellenőrzést."""
+        """Elindítja az időzített karbantartási ciklust."""
 
         self.scheduler = AsyncIOScheduler()
 
         self.scheduler.add_job(
-            self.check_database_status,
+            self.run_maintenance_cycle,
             trigger="interval",
             minutes=self.check_interval_minutes,
-            id="database_status_check",
+            id="maintenance_cycle",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+            next_run_time=datetime.now(timezone.utc),
         )
 
         self.scheduler.start()
 
         logger.info("Az időzített karbantartás elindult.")
+
+    async def run_maintenance_cycle(self) -> dict:
+        """Ellenőrzi a projektet, majd feldolgozza az engedélyezett kérést."""
+
+        result = await self.check_database_status()
+        if not result["success"]:
+            return result
+
+        try:
+            request = self.load_maintenance_request()
+        except FileNotFoundError:
+            logger.info("Nincs feldolgozható karbantartási kérés.")
+            return result
+
+        if not request.get("authorized") or request.get("completed"):
+            logger.info(
+                "Nincs engedélyezett, befejezetlen karbantartási kérés."
+            )
+            return result
+
+        logger.info(
+            "Az ütemezett ciklus feldolgozza a kérést: %s",
+            request.get("request_id"),
+        )
+        return await self.replace_database()
+
     def stop_scheduler(self):
-        """Leállítja az időzített ellenőrzést."""
+        """Leállítja az időzített karbantartási ciklust."""
 
         if hasattr(self, "scheduler") and self.scheduler.running:
             self.scheduler.shutdown(wait=False)
@@ -689,9 +906,11 @@ class MaintenanceController:
                     "A karbantartási kérés nem az aktuális Neon-projektre vonatkozik."
                 )
 
+            request_id = request["request_id"]
+            self.record_replacement_event(request_id, "started")
             logger.info(
                 "Engedélyezett karbantartási kérés: %s",
-                request["request_id"]
+                request_id
             )
             source_database_url = os.getenv("NEON_DIRECT_URL")
             source_project_id = os.getenv("NEON_PROJECT_ID")
@@ -700,15 +919,20 @@ class MaintenanceController:
                     "Hiányzik a forrás Neon projekt vagy adatbázis URL."
                 )
 
-            run = self.load_run_state(request["request_id"])
+            run = self.load_run_state(request_id)
             if run is None:
                 run = {
-                    "request_id": request["request_id"],
+                    "request_id": request_id,
                     "source_project_id": source_project_id,
                     "phase": "requested",
                     "started_at": datetime.now(timezone.utc).isoformat(),
                 }
                 self.save_run_state(run)
+                self.record_replacement_event(
+                    request_id,
+                    "phase",
+                    phase="requested",
+                )
             elif run.get("source_project_id") != source_project_id:
                 raise RuntimeError(
                     "A mentett karbantartási futás forrása eltér az aktuális projekttől."
@@ -736,35 +960,42 @@ class MaintenanceController:
                     "message": "Ez a karbantartási futás már sikeresen befejeződött.",
                 }
 
-            if not self._phase_reached(run, "writes_paused"):
-                await self.verify_backend_write_gate()
-                set_maintenance_mode(source_database_url, True)
-                self.save_run_state(run, phase="writes_paused")
-                logger.info("Az adatbázis-írások karbantartási zárral letiltva.")
-
-            backup_path = Path(run["backup_path"]) if run.get("backup_path") else None
+            backup_path = (
+                Path(run["backup_path"]) if run.get("backup_path") else None
+            )
             if backup_path is None or not backup_path.is_file():
                 if self._phase_reached(run, "backup_created"):
                     raise FileNotFoundError(
                         "A korábban nyilvántartott végső mentés nem található; "
                         "a karbantartás aktív marad."
                     )
-                backup_path = await asyncio.to_thread(
-                    self.backup_manager.create_postgres_backup
+                try:
+                    storage_metrics = self.check_backup_storage(
+                        source_database_url
+                    )
+                except Exception as error:
+                    self.record_replacement_event(
+                        request_id,
+                        "preflight",
+                        check="backup_storage",
+                        result="failed",
+                        error_type=type(error).__name__,
+                    )
+                    raise
+                self.record_replacement_event(
+                    request_id,
+                    "preflight",
+                    check="backup_storage",
+                    result="passed",
+                    metrics=storage_metrics,
                 )
-                self.save_run_state(
-                    run,
-                    phase="backup_created",
-                    backup_path=str(backup_path.resolve()),
-                )
-            logger.info("Végső biztonsági mentés: %s", backup_path)
 
             replacement_name = run.get("replacement_name")
             if not replacement_name:
                 request_slug = re.sub(
                     r"[^a-z0-9-]+",
                     "-",
-                    request["request_id"].lower(),
+                    request_id.lower(),
                 ).strip("-")
                 replacement_name = f"massage-salon-replacement-{request_slug}"
                 self.save_run_state(run, replacement_name=replacement_name)
@@ -782,13 +1013,51 @@ class MaintenanceController:
                 new_project_id = matches[0].get("id")
                 if not new_project_id:
                     raise RuntimeError(
-                        "A Neon-projekt egyeztetése nem adott projektazonosítót."
+                        "A Neon-projekt egyeztetése nem adott "
+                        "projektazonosítót."
                     )
                 self.save_run_state(
                     run,
                     phase="project_created",
                     replacement_project_id=new_project_id,
                 )
+
+            if not new_project_id:
+                try:
+                    quota_metrics = await self.check_neon_project_quota()
+                except Exception as error:
+                    self.record_replacement_event(
+                        request_id,
+                        "preflight",
+                        check="neon_project_quota",
+                        result="failed",
+                        error_type=type(error).__name__,
+                    )
+                    raise
+                self.record_replacement_event(
+                    request_id,
+                    "preflight",
+                    check="neon_project_quota",
+                    result="passed",
+                    metrics=quota_metrics,
+                )
+
+            if not self._phase_reached(run, "writes_paused"):
+                await self.verify_backend_write_gate()
+                set_maintenance_mode(source_database_url, True)
+                self.save_run_state(run, phase="writes_paused")
+                logger.info("Az adatbázis-írások karbantartási zárral letiltva.")
+
+            if backup_path is None or not backup_path.is_file():
+                backup_path = await asyncio.to_thread(
+                    self.backup_manager.create_postgres_backup
+                )
+                self.save_run_state(
+                    run,
+                    phase="backup_created",
+                    backup_path=str(backup_path.resolve()),
+                )
+            logger.info("Végső biztonsági mentés: %s", backup_path)
 
             if not new_project_id:
                 self.save_run_state(run, creation_started=True)
@@ -876,6 +1145,12 @@ class MaintenanceController:
                 self.save_run_state(run, phase="deployed")
             except Exception as error:
                 logger.exception("Render átállás sikertelen; az írási zár aktív marad.")
+                self.record_replacement_event(
+                    request_id,
+                    "failed",
+                    phase=run.get("phase"),
+                    error_type=type(error).__name__,
+                )
                 return {
                     "success": False,
                     "database_restored": True,
@@ -902,6 +1177,11 @@ class MaintenanceController:
                 new_project_id,
                 new_database_url,
             )
+            self.record_replacement_event(
+                request_id,
+                "succeeded",
+                phase="completed",
+            )
 
             return {
                 "success": True,
@@ -913,4 +1193,16 @@ class MaintenanceController:
             logger.exception(
                 "Az adatbázis-helyettesítési folyamat sikertelen."
             )
+            if "request_id" in locals():
+                try:
+                    self.record_replacement_event(
+                        request_id,
+                        "failed",
+                        phase=run.get("phase") if "run" in locals() else None,
+                        error_type=type(error).__name__,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Nem sikerült tartósan rögzíteni a csere hibáját."
+                    )
             raise

@@ -228,6 +228,49 @@ class NeonProvider:
             "az erőforrás állapota bizonytalan."
         )
 
+    async def list_projects(self) -> list[dict]:
+        """Lekéri a Neon-szervezet összes aktív projektjét."""
+
+        organization_id = os.getenv("NEON_ORGANIZATION_ID")
+        if not organization_id:
+            raise ValueError(
+                "Hiányzik a NEON_ORGANIZATION_ID konfiguráció."
+            )
+
+        projects = []
+        cursor = None
+        seen_cursors = set()
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            while True:
+                params = {"org_id": organization_id, "limit": 400}
+                if cursor:
+                    if cursor in seen_cursors:
+                        raise RuntimeError(
+                            "A Neon-projektek lapozása ismétlődő kurzort adott."
+                        )
+                    seen_cursors.add(cursor)
+                    params["cursor"] = cursor
+
+                response = await client.get(
+                    f"{self.BASE_URL}/projects",
+                    headers=self.headers,
+                    params=params,
+                )
+                response.raise_for_status()
+                result = response.json()
+
+                if result.get("unavailable"):
+                    raise RuntimeError(
+                        "A Neon nem adott teljes projektlistát; "
+                        "a kvóta nem ellenőrizhető biztonságosan."
+                    )
+
+                projects.extend(result.get("projects", []))
+                cursor = result.get("pagination", {}).get("cursor")
+                if not cursor:
+                    return projects
+
     async def get_connection_uri(
         self,
         project_id: str,

@@ -16,16 +16,11 @@ async def main():
     controller = MaintenanceController()
 
     try:
-        result = await controller.check_database_status()
-
-        if result["success"]:
-            print("A Neon projekt elérhető.")
-        else:
-            print("Nem sikerült elérni a Neon projektet.")
-
         controller.start_scheduler()
-
-        print("A karbantartó program fut. Leállítás: Ctrl+C")
+        print(
+            "A karbantartó program fut; az első ellenőrzés azonnal elindul, "
+            "majd az ütemezett ciklusok ismétlődnek. Leállítás: Ctrl+C"
+        )
 
         while True:
             await asyncio.sleep(1)

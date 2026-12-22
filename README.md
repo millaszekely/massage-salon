@@ -63,13 +63,13 @@ visszautasított.
 ## Környezet
 
 Támogatott Python-verzió: **Python 3.12**. A rögzített csomagok a
-[requirements.txt](/home/sz-kely-kamilla/Documents/Egyetem/Masszázs%20szalon/requirements.txt)
-fájlban találhatók.
+[requirements.txt](requirements.txt) fájlban találhatók.
 
 Telepítési parancsok Linuxon:
 
+A tároló gyökérkönyvtárából futtassa:
+
 ```bash
-cd "/home/sz-kely-kamilla/Documents/Egyetem/Masszázs szalon"
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
@@ -96,8 +96,9 @@ python start.py
 ```
 
 Az indítószkript elindítja a backendet és a frontendet. Ha a Neon környezetváltozók
-be vannak állítva, elindítja a karbantartási ellenőrzőt is. Az indítószkript nem töröl
-adatbázist és nem indít adatbáziscserét. Leállítás: `Ctrl+C`.
+be vannak állítva, elindítja a karbantartót is. A karbantartó induláskor, majd az
+ütemezett ellenőrzések során feldolgozza az engedélyezett, befejezetlen
+adatbáziscseréhez tartozó kérelmet. Leállítás: `Ctrl+C`.
 
 API dokumentáció helyben: `http://127.0.0.1:8000/docs`.
 
@@ -118,11 +119,13 @@ helyettesít a tesztcsomag.
 python -m maintenance
 ```
 
-A karbantartó APSchedulerrel alapértelmezés szerint 30 percenként ellenőrzi a Neon
-projekt állapotát.
-Minden hálózati művelethez `httpx.AsyncClient` és időkorlát tartozik. Csere csak
-`maintenance/maintenance_state.json` előzetesen engedélyezett és befejezetlen kérésére
-indulhat.
+A karbantartó induláskor, majd APSchedulerrel alapértelmezés szerint 30 percenként
+aszinkron módon ellenőrzi a Neon-projekt állapotát. Sikeres ellenőrzés után
+feldolgozza a `maintenance/maintenance_state.json` fájlban lévő, előzetesen
+engedélyezett és befejezetlen kérelmet. Engedély nélküli, már teljesített kérés, hiányzó
+kérés vagy sikertelen állapotellenőrzés nem indít adatbáziscserét. Cserehiba esetén a
+hiba naplózódik, és az ütemező a következő ciklusban folytatási kísérletet tesz.
+Minden hálózati művelethez `httpx.AsyncClient` és időkorlát tartozik.
 
 Az ellenőrzés időköze a `MAINTENANCE_INTERVAL_MINUTES` változóval állítható
 (alapértéke 30 perc). Ha a Neon API `expires_at` mezőt ad vissza, a vezérlő UTC-re
@@ -132,12 +135,25 @@ jelöli, nem a projekt lejáratát.
 
 Az új Neon-projekt az aktuális projekt régióját és PostgreSQL-verzióját örökli. A
 compute tartomány a `NEON_COMPUTE_MIN_CU` és `NEON_COMPUTE_MAX_CU` változóval
-adható meg; az alapérték 0.25–1 CU. A Neon fiókcsomagot és a létrehozható projektek
-kvótáját a Neon-fiók határozza meg, ezeket a program nem váltja át automatikusan.
+adható meg; az alapérték 0.25–1 CU. A `NEON_MAX_PROJECTS` értékét a Neon-fiók tényleges
+projektlimitjére kell beállítani. A vezérlő az API-ból lekéri az összes aktív projektet,
+és csak akkor folytatja a cserét, ha még egy projekt belefér. A [Neon projektlista API](https://neon.com/docs/reference/api/projects/list-projects)
+nem adja vissza az adott csomaghoz tartozó effektív limitet; a csomagkorlátok a
+[Neon plans dokumentációban](https://neon.com/docs/introduction/plans) találhatók.
+Ezért hiányzó vagy hibás beállításnál a program az adatbázis-írások letiltása előtt
+leáll.
 
 A mentés formátuma PostgreSQL esetén `pg_dump --format=custom` fájl a `backups/`
-mappában, helyi SQLite esetén a mentett fájl másolata. A mentés független, naplózott
-helyre kerül, és tartalmazza a létrehozás időpontját és forrásazonosítót.
+mappában, helyi SQLite esetén a mentett fájl másolata. PostgreSQL-csere előtt a
+vezérlő lekéri a forrásadatbázis méretét, majd a mentési köteten legalább a becsült
+adatbázisméret plusz 20% vagy 128 MiB (amelyik nagyobb) szabad helyet követel meg.
+Elégtelen tárhely esetén a csere az írások letiltása előtt leáll.
+
+A cserefutás titokmentes, tartós eseménynaplója a
+`maintenance/logs/replacement.jsonl` fájlba kerül. Kizárólag UTC időpontot,
+engedélyezett kérésazonosítót vagy annak rövid hashét, eseményt és cserefázist rögzít;
+kapcsolati URL-eket, API-kulcsokat és kivételszövegeket nem ír bele. A naplófájl nincs
+Gitben követve.
 
 Éles adatbáziscserénél először telepítse Renderre azt a backend-verziót, amely a
 `/health` válaszban `write_gate: "database_row_lock_v1"` mezőt ad. A karbantartó ezt
@@ -157,7 +173,7 @@ Render-erőforrásokat módosít. A kérés- és futásállapot-fájlok nincsene
 
 ## GitHub Actions és hibajavítás igazolása
 
-A [python-tests.yml](/home/sz-kely-kamilla/Documents/Egyetem/Masszázs%20szalon/.github/workflows/python-tests.yml)
+[python-tests.yml](.github/workflows/python-tests.yml)
 munkafolyamat minden `push` és `pull_request` esetén Python 3.12-t állít be,
 telepíti a függőségeket és lefuttatja a közös pytest csomagot.
 

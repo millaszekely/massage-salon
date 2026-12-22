@@ -1,5 +1,6 @@
 import pytest
 import asyncio
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from datetime import datetime, timedelta, timezone
@@ -212,9 +213,106 @@ def test_scheduler_uses_configured_interval(monkeypatch):
         lambda: scheduler,
     )
 
-    MaintenanceController().start_scheduler()
+    controller = MaintenanceController()
+    controller.start_scheduler()
 
     assert scheduler.add_job.call_args.kwargs["minutes"] == 17
+    assert (
+        scheduler.add_job.call_args.args[0].__name__
+        == "run_maintenance_cycle"
+    )
+    assert scheduler.add_job.call_args.kwargs["next_run_time"] is not None
+
+
+@pytest.mark.asyncio
+async def test_maintenance_cycle_skips_when_request_file_is_missing(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.check_database_status = AsyncMock(
+        return_value={"success": True}
+    )
+    controller.load_maintenance_request = MagicMock(
+        side_effect=FileNotFoundError
+    )
+    controller.replace_database = AsyncMock()
+
+    result = await controller.run_maintenance_cycle()
+
+    assert result == {"success": True}
+    controller.replace_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_cycle_processes_authorized_pending_request(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.check_database_status = AsyncMock(
+        return_value={"success": True}
+    )
+    controller.load_maintenance_request = MagicMock(
+        return_value={
+            "request_id": "TEST-MAINT-PENDING",
+            "authorized": True,
+            "completed": False,
+        }
+    )
+    controller.replace_database = AsyncMock(
+        return_value={"success": True, "message": "Csere kész."}
+    )
+
+    result = await controller.run_maintenance_cycle()
+
+    assert result == {"success": True, "message": "Csere kész."}
+    controller.check_database_status.assert_awaited_once()
+    controller.replace_database.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "maintenance_request",
+    [
+        {"authorized": False, "completed": False},
+        {"authorized": True, "completed": True},
+    ],
+)
+async def test_maintenance_cycle_skips_unauthorized_or_completed_request(
+    monkeypatch, maintenance_request
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.check_database_status = AsyncMock(
+        return_value={"success": True}
+    )
+    controller.load_maintenance_request = MagicMock(
+        return_value=maintenance_request
+    )
+    controller.replace_database = AsyncMock()
+
+    result = await controller.run_maintenance_cycle()
+
+    assert result == {"success": True}
+    controller.replace_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_cycle_skips_request_after_status_failure(monkeypatch):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.check_database_status = AsyncMock(
+        return_value={"success": False}
+    )
+    controller.load_maintenance_request = MagicMock()
+    controller.replace_database = AsyncMock()
+
+    result = await controller.run_maintenance_cycle()
+
+    assert result == {"success": False}
+    controller.load_maintenance_request.assert_not_called()
+    controller.replace_database.assert_not_awaited()
 
 
 def test_scheduler_rejects_non_positive_interval(monkeypatch):
@@ -314,6 +412,162 @@ async def test_create_replacement_project_rejects_missing_postgres_version(
 
     with pytest.raises(ValueError, match="verziója nem ismert"):
         await provider.create_replacement_project("test-replacement")
+
+
+@pytest.mark.asyncio
+async def test_list_projects_uses_pagination(provider, monkeypatch):
+    monkeypatch.setenv("NEON_ORGANIZATION_ID", "test-organization")
+    responses = []
+    for payload in (
+        {
+            "projects": [{"id": "project-1"}],
+            "pagination": {"cursor": "page-2"},
+        },
+        {"projects": [{"id": "project-2"}], "pagination": {}},
+    ):
+        response = MagicMock()
+        response.json.return_value = payload
+        response.raise_for_status.return_value = None
+        responses.append(response)
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.get = AsyncMock(side_effect=responses)
+
+    with patch(
+        "maintenance.provider.httpx.AsyncClient",
+        return_value=client,
+    ):
+        projects = await provider.list_projects()
+
+    assert [project["id"] for project in projects] == [
+        "project-1",
+        "project-2",
+    ]
+    assert client.get.await_args_list[1].kwargs["params"]["cursor"] == "page-2"
+
+
+@pytest.mark.asyncio
+async def test_list_projects_rejects_incomplete_api_result(provider, monkeypatch):
+    monkeypatch.setenv("NEON_ORGANIZATION_ID", "test-organization")
+    response = MagicMock()
+    response.json.return_value = {
+        "projects": [{"id": "project-1"}],
+        "unavailable": [{"id": "project-2"}],
+    }
+    response.raise_for_status.return_value = None
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.get = AsyncMock(return_value=response)
+
+    with patch(
+        "maintenance.provider.httpx.AsyncClient",
+        return_value=client,
+    ):
+        with pytest.raises(RuntimeError, match="teljes projektlistát"):
+            await provider.list_projects()
+
+
+def test_project_quota_requires_effective_account_limit(monkeypatch):
+    monkeypatch.delenv("NEON_MAX_PROJECTS", raising=False)
+
+    with pytest.raises(ValueError, match="NEON_MAX_PROJECTS"):
+        MaintenanceController._configured_project_limit()
+
+
+@pytest.mark.asyncio
+async def test_project_quota_blocks_when_no_project_slot_is_available(
+    monkeypatch,
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    monkeypatch.setenv("NEON_MAX_PROJECTS", "2")
+    controller = MaintenanceController()
+    controller.provider.list_projects = AsyncMock(
+        return_value=[{"id": "project-1"}, {"id": "project-2"}]
+    )
+
+    with pytest.raises(RuntimeError, match="kvóta"):
+        await controller.check_neon_project_quota()
+
+
+def test_backup_storage_check_requires_conservative_free_space(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.backup_manager.backup_directory = tmp_path / "backups"
+
+    connection = MagicMock()
+    connection.execute.return_value.scalar_one.return_value = 1024
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = connection
+    monkeypatch.setattr("maintenance.controller.create_engine", lambda _: engine)
+    monkeypatch.setattr(
+        "maintenance.controller.shutil.disk_usage",
+        lambda _: MagicMock(free=129 * 1024 * 1024),
+    )
+
+    controller.check_backup_storage("postgresql://test:test@localhost/source")
+
+    engine.dispose.assert_called_once()
+    connection.execute.assert_called_once()
+
+
+def test_backup_storage_check_fails_before_backup_if_space_is_low(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    controller.backup_manager.backup_directory = tmp_path / "backups"
+
+    connection = MagicMock()
+    connection.execute.return_value.scalar_one.return_value = 1024
+    engine = MagicMock()
+    engine.connect.return_value.__enter__.return_value = connection
+    monkeypatch.setattr("maintenance.controller.create_engine", lambda _: engine)
+    monkeypatch.setattr(
+        "maintenance.controller.shutil.disk_usage",
+        lambda _: MagicMock(free=1),
+    )
+
+    with pytest.raises(OSError, match="Nincs elegendő szabad tárhely"):
+        controller.check_backup_storage(
+            "postgresql://test:test@localhost/source"
+        )
+
+    engine.dispose.assert_called_once()
+
+
+def test_replacement_audit_log_contains_only_allowlisted_fields(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NEON_API_KEY", "test-api-key")
+    monkeypatch.setenv("NEON_PROJECT_ID", "test-project-id")
+    controller = MaintenanceController()
+    audit_path = tmp_path / "logs" / "replacement.jsonl"
+    monkeypatch.setattr(
+        controller,
+        "audit_log_path",
+        lambda: audit_path,
+    )
+
+    controller.record_replacement_event(
+        "postgresql://secret:password@example.invalid/db",
+        "phase",
+        phase="verified",
+    )
+
+    entry = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert entry["event"] == "phase"
+    assert entry["phase"] == "verified"
+    assert len(entry["request_id"]) == 16
+    assert "secret" not in audit_path.read_text(encoding="utf-8")
+    assert "password" not in audit_path.read_text(encoding="utf-8")
 
 
 def test_postgres_backup_missing_url(tmp_path, monkeypatch):
@@ -432,6 +686,11 @@ def prepare_replace_database_test(monkeypatch, tmp_path, render_mock):
     )
 
     controller.complete_maintenance_request = MagicMock()
+    monkeypatch.setattr(
+        controller,
+        "audit_log_path",
+        lambda: tmp_path / "logs" / "replacement.jsonl",
+    )
 
     backup_file = tmp_path / "backup.dump"
     backup_file.write_text("test backup")
@@ -695,6 +954,34 @@ async def test_replace_database_verifies_data_and_unlocks_only_after_probe(
     controller.complete_maintenance_request.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_quota_preflight_stops_before_disabling_source_writes(
+    monkeypatch, tmp_path
+):
+    render_mock = MagicMock()
+    controller = prepare_replace_database_test(
+        monkeypatch, tmp_path, render_mock
+    )
+    run_state = controller.load_run_state.return_value
+    run_state["phase"] = "requested"
+    run_state.pop("replacement_project_id")
+    controller.check_neon_project_quota = AsyncMock(
+        side_effect=RuntimeError("A Neon-projektkvóta betelt.")
+    )
+    maintenance_mode = MagicMock()
+    monkeypatch.setattr(
+        "maintenance.controller.set_maintenance_mode",
+        maintenance_mode,
+    )
+
+    with pytest.raises(RuntimeError, match="kvóta betelt"):
+        await controller.replace_database()
+
+    controller.check_neon_project_quota.assert_awaited_once()
+    controller.verify_backend_write_gate.assert_not_awaited()
+    maintenance_mode.assert_not_called()
+
+
 def test_synchronize_postgres_sequences_aligns_all_auto_id_tables(monkeypatch):
     connection = MagicMock()
     engine = MagicMock()
@@ -922,6 +1209,11 @@ async def test_interrupted_project_creation_does_not_create_duplicate(
     controller.save_run_state = MagicMock()
     controller.provider.find_projects_by_name = AsyncMock(return_value=[])
     controller.provider.create_replacement_project = AsyncMock()
+    monkeypatch.setattr(
+        controller,
+        "audit_log_path",
+        lambda: tmp_path / "logs" / "replacement.jsonl",
+    )
 
     with pytest.raises(RuntimeError, match="nem egyértelmű"):
         await controller.replace_database()

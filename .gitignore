@@ -23,6 +23,7 @@ backups/
 *.dump
 maintenance/maintenance_state.json
 maintenance/run_state.json
+maintenance/logs/
 
 # IDE
 .vscode/
